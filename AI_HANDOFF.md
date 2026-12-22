@@ -6,7 +6,7 @@
 
 ## 1. 环境与关键路径
 
-- **目标软件**：Abaqus/CAE（Windows，内核内置 Python 3）
+- **目标软件**：Abaqus/CAE 2024 及以上（Windows，内核内置 Python 3；不支持 Abaqus 2023 及更早的 Python 2.7 版本）
 - **插件安装目录**：`%USERPROFILE%\abaqus_plugins\abaqus_ai_bridge\`
   - 启动 Abaqus/CAE 后约 1.5 秒自动启动监听；顶部菜单 `Plug-ins -> AI Bridge` 可手动启停或查看状态。
 - **会话发现文件（必读）**：`%USERPROFILE%\.abaqus_ai_bridge\session.json`
@@ -35,9 +35,10 @@ python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" eval "list(mdb.m
 ```
 
 ### 2.3 执行多行建模脚本（强烈推荐）
-在 Windows PowerShell 中，多行 Python 脚本建议先写入本地 `.py` 文件，再用 `exec-file` 执行，避免命令行引号转义问题：
+在 Windows PowerShell 中，多行 Python 脚本建议先写入本地 `.py` 文件，再用 `exec-file` 执行，避免命令行引号转义问题（复杂网格等耗时脚本可加 `--timeout <秒>`）：
 ```powershell
 python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" exec-file "path\to\script.py"
+python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" --timeout 300 exec-file "path\to\heavy_mesh.py"
 ```
 
 ### 2.4 其他常用命令

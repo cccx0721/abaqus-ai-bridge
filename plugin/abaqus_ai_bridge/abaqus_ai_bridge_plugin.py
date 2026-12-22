@@ -29,12 +29,13 @@ from abaqusConstants import ALL
 from abaqusGui import *
 
 PLUGIN_NAME = "Abaqus AI Bridge"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.1.1"
 HOST = "127.0.0.1"
 PORT_RANGE = range(18765, 18776)
 POLL_INTERVAL_MS = 50
 AUTOSTART_DELAY_MS = 1500
 MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MB request body cap
+MAX_LOG_BYTES = 1 * 1024 * 1024    # 1 MB log rotation threshold
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".abaqus_ai_bridge")
@@ -50,6 +51,11 @@ MIRROR_SESSION_FILE = os.environ.get("ABAQUS_BRIDGE_MIRROR_SESSION", "").strip()
 def _log_file(text):
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) >= MAX_LOG_BYTES:
+            try:
+                os.replace(LOG_FILE, LOG_FILE + ".1")
+            except Exception:
+                pass
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
     except Exception:

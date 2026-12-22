@@ -107,7 +107,18 @@ def _parse_args(argv):
     return positional, timeout_override
 
 
+def _configure_stdio():
+    """Avoid UnicodeEncodeError on Windows GBK/CP936 consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main():
+    _configure_stdio()
     try:
         args, timeout_override = _parse_args(sys.argv[1:])
     except ValueError as exc:

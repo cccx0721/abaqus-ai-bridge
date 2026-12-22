@@ -23,12 +23,16 @@ abaqus-ai-bridge/
 └── README.md
 ```
 
+## Requirements
+- **Abaqus/CAE 2024 or later** (embedded Python 3; tested on Abaqus/CAE 2026 with Python 3.10). Older Abaqus versions (2023 and earlier using Python 2.7) are not supported.
+- **Python 3** (standard library only) for running the CLI client.
+
 ## Quick Install (Windows)
 Run in PowerShell:
 ```powershell
 .\install.ps1
 ```
-Then restart **Abaqus/CAE** (tested on Abaqus/CAE 2026 / Python 3.10).
+Then restart **Abaqus/CAE**.
 - The bridge auto-starts ~1.5s after Abaqus/CAE launches.
 - Manage manually anytime under **`Plug-ins -> AI Bridge`** (`Start Server`, `Stop Server`, `Show Connection Info...`).
 
@@ -38,6 +42,8 @@ python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" ping
 python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" status
 python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" exec "print(list(mdb.models.keys()))"
 python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" exec-file .\my_model.py
+# Custom timeout (seconds) for heavy meshing or boolean operations:
+python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" --timeout 300 exec-file .\heavy_mesh.py
 ```
 
 ## HTTP REST API
