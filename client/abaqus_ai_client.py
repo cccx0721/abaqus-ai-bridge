@@ -8,9 +8,9 @@ Usage:
     python abaqus_ai_client.py ping
     python abaqus_ai_client.py status
     python abaqus_ai_client.py openapi
-    python abaqus_ai_client.py exec "print(list(mdb.models.keys()))"
-    python abaqus_ai_client.py eval "list(mdb.models.keys())"
-    python abaqus_ai_client.py exec-file path/to/script.py
+    python abaqus_ai_client.py [--timeout SEC] exec "print(list(mdb.models.keys()))"
+    python abaqus_ai_client.py [--timeout SEC] eval "list(mdb.models.keys())"
+    python abaqus_ai_client.py [--timeout SEC] exec-file path/to/script.py
     python abaqus_ai_client.py reset
     python abaqus_ai_client.py stop
 """
@@ -42,8 +42,11 @@ def find_session_file():
 
 
 def load_session():
-    with open(find_session_file(), "r", encoding="utf-8") as f:
-        return json.load(f)
+    session_path = find_session_file()
+    with open(session_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    data["_session_path"] = session_path
+    return data
 
 
 def request(method, path, payload=None, timeout=65):
@@ -63,38 +66,100 @@ def request(method, path, payload=None, timeout=65):
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code}: {body}") from exc
+    except urllib.error.URLError as exc:
+        raise ConnectionError(
+            f"Cannot connect to Abaqus AI Bridge at http://{sess['host']}:{sess['port']} "
+            f"({exc.reason}).\n"
+            f"Session file '{sess.get('_session_path')}' may be stale (Abaqus/CAE closed or bridge stopped).\n"
+            "Please open Abaqus/CAE and ensure Plug-ins -> AI Bridge -> Start Server is running."
+        ) from exc
+
+
+def _parse_args(argv):
+    timeout_override = None
+    positional = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--timeout", "-t"):
+            if i + 1 >= len(argv):
+                raise ValueError("Missing value after --timeout")
+            try:
+                timeout_override = float(argv[i + 1])
+            except ValueError as exc:
+                raise ValueError(f"Invalid --timeout value: {argv[i + 1]}") from exc
+            if timeout_override <= 0:
+                raise ValueError("--timeout must be > 0")
+            i += 2
+            continue
+        if arg.startswith("--timeout="):
+            raw_val = arg.split("=", 1)[1]
+            try:
+                timeout_override = float(raw_val)
+            except ValueError as exc:
+                raise ValueError(f"Invalid --timeout value: {raw_val}") from exc
+            if timeout_override <= 0:
+                raise ValueError("--timeout must be > 0")
+            i += 1
+            continue
+        positional.append(arg)
+        i += 1
+    return positional, timeout_override
 
 
 def main():
-    if len(sys.argv) < 2:
+    try:
+        args, timeout_override = _parse_args(sys.argv[1:])
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        sys.exit(2)
+
+    if not args:
         print(__doc__)
         sys.exit(1)
 
-    cmd = sys.argv[1].lower()
-    if cmd == "ping":
-        res = request("GET", "/ping", timeout=5)
-    elif cmd == "openapi":
-        res = request("GET", "/openapi.json", timeout=5)
-    elif cmd == "status":
-        res = request("GET", "/status", timeout=25)
-    elif cmd == "reset":
-        res = request("POST", "/reset", payload={}, timeout=15)
-    elif cmd == "stop":
-        res = request("POST", "/stop", payload={}, timeout=5)
-    elif cmd in ("exec", "eval"):
-        if len(sys.argv) < 3:
-            print(f"Usage: python abaqus_ai_client.py {cmd} \"<python code>\"")
+    cmd = args[0].lower()
+    exec_timeout = timeout_override if timeout_override is not None else 60.0
+    http_timeout = max(exec_timeout + 5.0, 10.0)
+
+    try:
+        if cmd == "ping":
+            res = request("GET", "/ping", timeout=timeout_override or 5)
+        elif cmd == "openapi":
+            res = request("GET", "/openapi.json", timeout=timeout_override or 5)
+        elif cmd == "status":
+            res = request("GET", "/status", timeout=timeout_override or 25)
+        elif cmd == "reset":
+            res = request("POST", "/reset", payload={}, timeout=timeout_override or 15)
+        elif cmd == "stop":
+            res = request("POST", "/stop", payload={}, timeout=timeout_override or 5)
+        elif cmd in ("exec", "eval"):
+            if len(args) < 2:
+                print(f"Usage: python abaqus_ai_client.py [--timeout SEC] {cmd} \"<python code>\"")
+                sys.exit(1)
+            res = request(
+                "POST",
+                "/exec",
+                payload={"code": args[1], "mode": cmd, "timeout": exec_timeout},
+                timeout=http_timeout,
+            )
+        elif cmd == "exec-file":
+            if len(args) < 2:
+                print("Usage: python abaqus_ai_client.py [--timeout SEC] exec-file <path.py>")
+                sys.exit(1)
+            with open(args[1], "r", encoding="utf-8") as f:
+                code = f.read()
+            res = request(
+                "POST",
+                "/exec",
+                payload={"code": code, "mode": "exec", "timeout": exec_timeout},
+                timeout=http_timeout,
+            )
+        else:
+            sys.stderr.write(f"Unknown command: {cmd}\n")
             sys.exit(1)
-        res = request("POST", "/exec", payload={"code": sys.argv[2], "mode": cmd})
-    elif cmd == "exec-file":
-        if len(sys.argv) < 3:
-            print("Usage: python abaqus_ai_client.py exec-file <path.py>")
-            sys.exit(1)
-        with open(sys.argv[2], "r", encoding="utf-8") as f:
-            code = f.read()
-        res = request("POST", "/exec", payload={"code": code, "mode": "exec"})
-    else:
-        print(f"Unknown command: {cmd}")
+    except (FileNotFoundError, ConnectionError, RuntimeError) as exc:
+        sys.stderr.write(f"Error: {exc}\n")
         sys.exit(1)
 
     print(json.dumps(res, ensure_ascii=False, indent=2))

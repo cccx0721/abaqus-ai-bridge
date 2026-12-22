@@ -148,6 +148,10 @@ def handle_request(req_file, resp_file):
                         val = ns.get("_result", None)
                 response["ok"] = True
                 response["result"] = val
+            except SystemExit as exc:
+                # Prevent user/AI scripts calling sys.exit() from killing ABQcaeK.exe
+                response["ok"] = False
+                response["error"] = "SystemExit intercepted (kernel kept alive): code=%r" % (exc.code,)
             except Exception:
                 response["ok"] = False
                 response["error"] = traceback.format_exc()

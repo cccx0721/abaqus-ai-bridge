@@ -15,6 +15,7 @@ Features:
     - Per-session random token stored in ~/.abaqus_ai_bridge/session.json.
 """
 
+import atexit
 import json
 import os
 import queue
@@ -28,11 +29,12 @@ from abaqusConstants import ALL
 from abaqusGui import *
 
 PLUGIN_NAME = "Abaqus AI Bridge"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 HOST = "127.0.0.1"
 PORT_RANGE = range(18765, 18776)
 POLL_INTERVAL_MS = 50
 AUTOSTART_DELAY_MS = 1500
+MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MB request body cap
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".abaqus_ai_bridge")
@@ -152,8 +154,17 @@ def _build_openapi_spec(port):
     }
 
 
+class _RequestError(Exception):
+    def __init__(self, status_code, message):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
 class _BridgeHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # On Windows, SO_REUSEADDR allows two processes to bind the same port simultaneously,
+    # breaking multi-instance port fallback. Disable it on Windows.
+    allow_reuse_address = (os.name != "nt")
     daemon_threads = True
 
     def __init__(self, server_address, controller):
@@ -173,6 +184,25 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _check_host(self):
+        """Reject non-loopback Host headers to prevent browser DNS rebinding."""
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if not host_hdr:
+            return True
+        port = self.server.controller.port
+        allowed = {
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            "127.0.0.1:%s" % port,
+            "localhost:%s" % port,
+            "[::1]:%s" % port,
+        }
+        if host_hdr not in allowed:
+            self._send_json(403, {"ok": False, "error": "Forbidden Host header: %s" % host_hdr})
+            return False
+        return True
+
     def _check_auth(self):
         token = self.headers.get("X-Bridge-Token", "")
         if not secrets.compare_digest(token, self.server.controller.token):
@@ -181,11 +211,27 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
         return True
 
     def _read_json(self):
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len or "0")
+        except (TypeError, ValueError):
+            raise _RequestError(400, "Invalid Content-Length header")
+        if length < 0:
+            raise _RequestError(400, "Negative Content-Length header")
+        if length > MAX_BODY_BYTES:
+            raise _RequestError(413, "Request body exceeds maximum allowed size (%d bytes)" % MAX_BODY_BYTES)
         raw = self.rfile.read(length) if length > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise _RequestError(400, "Invalid JSON body: %s" % exc)
+        if not isinstance(parsed, dict):
+            raise _RequestError(400, "JSON body must be an object")
+        return parsed
 
     def do_GET(self):
+        if not self._check_host():
+            return
         ctrl = self.server.controller
         if self.path == "/ping":
             self._send_json(200, {
@@ -212,6 +258,8 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Not found: %s" % self.path})
 
     def do_POST(self):
+        if not self._check_host():
+            return
         if not self._check_auth():
             return
         ctrl = self.server.controller
@@ -229,13 +277,20 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
         if self.path == "/exec":
             try:
                 body = self._read_json()
-            except Exception as exc:
-                self._send_json(400, {"ok": False, "error": "Invalid JSON body: %s" % exc})
+            except _RequestError as exc:
+                self._send_json(exc.status_code, {"ok": False, "error": exc.message})
                 return
 
             code = body.get("code", "")
             mode = body.get("mode", "exec")
-            timeout = float(body.get("timeout", 60.0))
+            try:
+                timeout = float(body.get("timeout", 60.0))
+            except (TypeError, ValueError):
+                self._send_json(400, {"ok": False, "error": "Invalid 'timeout': must be a number"})
+                return
+            if not (timeout > 0):
+                self._send_json(400, {"ok": False, "error": "Invalid 'timeout': must be > 0"})
+                return
             if mode not in ("exec", "eval"):
                 self._send_json(400, {"ok": False, "error": "mode must be 'exec' or 'eval'"})
                 return
@@ -263,6 +318,7 @@ class _PendingJob(object):
         self.event = threading.Event()
         self.response = None
         self.dispatched_at = None
+        self.cancelled = False
 
 
 class AIBridgeController(FXObject):
@@ -384,12 +440,22 @@ class AIBridgeController(FXObject):
                 pass
 
     def _remove_session_files(self):
+        """Remove session file only if it still belongs to this GUI process."""
         targets = [SESSION_FILE]
         if MIRROR_SESSION_FILE:
             targets.append(MIRROR_SESSION_FILE)
+        my_pid = os.getpid()
         for p in targets:
             try:
-                if os.path.exists(p):
+                if not os.path.exists(p):
+                    continue
+                owner_pid = None
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        owner_pid = json.load(f).get("gui_pid")
+                except Exception:
+                    owner_pid = my_pid
+                if owner_pid in (None, my_pid):
                     os.remove(p)
             except Exception:
                 pass
@@ -459,8 +525,9 @@ class AIBridgeController(FXObject):
     def request_stop(self):
         self._stop_requested = True
 
-    def stop_server(self):
+    def stop_server(self, *args, **kwargs):
         if not self.running:
+            self._remove_session_files()
             return
         self.running = False
         self._stop_requested = False
@@ -473,6 +540,7 @@ class AIBridgeController(FXObject):
             self._poll_timer = None
 
         if self._inflight is not None:
+            self._inflight.cancelled = True
             self._inflight.response = {"ok": False, "error": "Bridge stopped before job completed"}
             self._inflight.event.set()
             self._inflight = None
@@ -480,6 +548,7 @@ class AIBridgeController(FXObject):
         while not self._job_queue.empty():
             try:
                 job = self._job_queue.get_nowait()
+                job.cancelled = True
                 job.response = {"ok": False, "error": "Bridge stopped before job started"}
                 job.event.set()
             except queue.Empty:
@@ -514,6 +583,10 @@ class AIBridgeController(FXObject):
         self._job_queue.put(job)
         finished = job.event.wait(timeout=timeout + 2.0)
         if not finished:
+            # Mark cancelled so onTimeoutPoll never dispatches a ghost job later.
+            job.cancelled = True
+            if job.dispatched_at is None:
+                self._cleanup_job_files(job)
             return {"ok": False, "error": "Timed out waiting for Abaqus kernel response (%.1fs)" % timeout}
         return job.response or {"ok": False, "error": "Empty response from kernel"}
 
@@ -569,6 +642,7 @@ class AIBridgeController(FXObject):
                     self._inflight = None
                     job.event.set()
                 elif (time.time() - job.dispatched_at) > job.timeout:
+                    job.cancelled = True
                     job.response = {
                         "ok": False,
                         "error": "Kernel execution exceeded timeout (%.1fs)" % job.timeout,
@@ -577,14 +651,17 @@ class AIBridgeController(FXObject):
                     self._inflight = None
                     job.event.set()
 
-            if self._inflight is None and not self._job_queue.empty():
+            while self._inflight is None and not self._job_queue.empty():
                 try:
                     next_job = self._job_queue.get_nowait()
                 except queue.Empty:
-                    next_job = None
-                if next_job is not None:
-                    if self._dispatch_to_kernel(next_job):
-                        self._inflight = next_job
+                    break
+                if next_job.cancelled:
+                    self._cleanup_job_files(next_job)
+                    continue
+                if self._dispatch_to_kernel(next_job):
+                    self._inflight = next_job
+                    break
         except Exception as exc:
             _write_msg("Poll error: %s" % exc)
         finally:
@@ -633,7 +710,8 @@ toolset.registerGuiMenuButton(
 _log_file("Plugin registered successfully (GUI PID=%d)." % os.getpid())
 _BRIDGE_CONTROLLER.schedule_autostart()
 
+atexit.register(_BRIDGE_CONTROLLER.stop_server)
 try:
-    addExitCallback(lambda: _BRIDGE_CONTROLLER.stop_server())
+    addExitCallback(lambda *args, **kwargs: _BRIDGE_CONTROLLER.stop_server())
 except Exception:
     pass
