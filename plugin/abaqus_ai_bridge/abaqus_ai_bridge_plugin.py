@@ -1,0 +1,639 @@
+# -*- coding: utf-8 -*-
+"""
+Abaqus/CAE Standard AI Bridge GUI Plug-in.
+
+Installed in:
+    %USERPROFILE%/abaqus_plugins/abaqus_ai_bridge/abaqus_ai_bridge_plugin.py
+
+Features:
+    - Model-agnostic local REST API (http://127.0.0.1:18765) usable by any AI
+      assistant (Antigravity, ChatGPT, Claude, Codex, Cursor, custom Python).
+    - Non-blocking GUI: background HTTP thread + FOX main-thread timer dispatching
+      discrete commands via sendCommand(...) so the 3D Viewport and Model Tree
+      update immediately and the GUI remains 100% interactive.
+    - Self-describing OpenAPI 3.0 spec at GET /openapi.json.
+    - Per-session random token stored in ~/.abaqus_ai_bridge/session.json.
+"""
+
+import json
+import os
+import queue
+import secrets
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from abaqusConstants import ALL
+from abaqusGui import *
+
+PLUGIN_NAME = "Abaqus AI Bridge"
+PLUGIN_VERSION = "1.0.0"
+HOST = "127.0.0.1"
+PORT_RANGE = range(18765, 18776)
+POLL_INTERVAL_MS = 50
+AUTOSTART_DELAY_MS = 1500
+
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_DIR = os.path.join(os.path.expanduser("~"), ".abaqus_ai_bridge")
+IPC_DIR = os.path.join(STATE_DIR, "ipc")
+SESSION_FILE = os.path.join(STATE_DIR, "session.json")
+CLIENT_SCRIPT = os.path.join(STATE_DIR, "abaqus_ai_client.py")
+LOG_FILE = os.path.join(STATE_DIR, "plugin.log")
+
+# Optional extra session mirror path via environment variable
+MIRROR_SESSION_FILE = os.environ.get("ABAQUS_BRIDGE_MIRROR_SESSION", "").strip()
+
+
+def _log_file(text):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+    except Exception:
+        pass
+
+
+def _write_msg(text):
+    line = "[AbaqusAIBridge] " + str(text)
+    _log_file(line)
+    try:
+        mw = getAFXApp().getAFXMainWindow()
+        if mw is not None:
+            mw.writeToMessageArea(line)
+            return
+    except Exception:
+        pass
+    try:
+        print(line)
+    except Exception:
+        pass
+
+
+def _build_openapi_spec(port):
+    return {
+        "openapi": "3.0.3",
+        "info": {
+            "title": "Abaqus/CAE Local AI Bridge API",
+            "version": PLUGIN_VERSION,
+            "description": (
+                "Model-agnostic local HTTP bridge for controlling a live Abaqus/CAE GUI session. "
+                "Protected endpoints require the X-Bridge-Token header found in ~/.abaqus_ai_bridge/session.json."
+            ),
+        },
+        "servers": [{"url": "http://%s:%d" % (HOST, port)}],
+        "components": {
+            "securitySchemes": {
+                "BridgeToken": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Bridge-Token",
+                }
+            }
+        },
+        "paths": {
+            "/ping": {
+                "get": {
+                    "summary": "Health check (no auth required)",
+                    "responses": {"200": {"description": "Bridge is reachable"}},
+                }
+            },
+            "/openapi.json": {
+                "get": {
+                    "summary": "OpenAPI 3.0 specification",
+                    "responses": {"200": {"description": "OpenAPI JSON"}},
+                }
+            },
+            "/status": {
+                "get": {
+                    "summary": "Inspect live Abaqus/CAE models, parts, steps, jobs, and active viewport",
+                    "security": [{"BridgeToken": []}],
+                    "responses": {"200": {"description": "Live Abaqus status JSON"}},
+                }
+            },
+            "/exec": {
+                "post": {
+                    "summary": "Execute Python code in the live Abaqus/CAE kernel main thread",
+                    "security": [{"BridgeToken": []}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["code"],
+                                    "properties": {
+                                        "code": {"type": "string", "description": "Python code to run in Abaqus kernel"},
+                                        "mode": {"type": "string", "enum": ["exec", "eval"], "default": "exec"},
+                                        "timeout": {"type": "number", "default": 60},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "Execution result with stdout, stderr, result, error"}},
+                }
+            },
+            "/reset": {
+                "post": {
+                    "summary": "Reset custom variables in the kernel execution namespace",
+                    "security": [{"BridgeToken": []}],
+                    "responses": {"200": {"description": "Namespace reset"}},
+                }
+            },
+            "/stop": {
+                "post": {
+                    "summary": "Stop the local bridge HTTP server",
+                    "security": [{"BridgeToken": []}],
+                    "responses": {"200": {"description": "Bridge stopping"}},
+                }
+            },
+        },
+    }
+
+
+class _BridgeHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address, controller):
+        super().__init__(server_address, _BridgeHTTPHandler)
+        self.controller = controller
+
+
+class _BridgeHTTPHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False, default=repr).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_auth(self):
+        token = self.headers.get("X-Bridge-Token", "")
+        if not secrets.compare_digest(token, self.server.controller.token):
+            self._send_json(403, {"ok": False, "error": "Invalid or missing X-Bridge-Token"})
+            return False
+        return True
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self):
+        ctrl = self.server.controller
+        if self.path == "/ping":
+            self._send_json(200, {
+                "ok": True,
+                "plugin": "abaqus-ai-bridge",
+                "version": PLUGIN_VERSION,
+                "gui_pid": os.getpid(),
+                "port": ctrl.port,
+                "running": ctrl.running,
+            })
+            return
+
+        if self.path == "/openapi.json":
+            self._send_json(200, _build_openapi_spec(ctrl.port))
+            return
+
+        if self.path == "/status":
+            if not self._check_auth():
+                return
+            resp = ctrl.submit_kernel_job({"action": "status"}, timeout=20.0)
+            self._send_json(200, resp)
+            return
+
+        self._send_json(404, {"ok": False, "error": "Not found: %s" % self.path})
+
+    def do_POST(self):
+        if not self._check_auth():
+            return
+        ctrl = self.server.controller
+
+        if self.path == "/stop":
+            ctrl.request_stop()
+            self._send_json(200, {"ok": True, "message": "Bridge stopping"})
+            return
+
+        if self.path == "/reset":
+            resp = ctrl.submit_kernel_job({"action": "reset"}, timeout=15.0)
+            self._send_json(200, resp)
+            return
+
+        if self.path == "/exec":
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body: %s" % exc})
+                return
+
+            code = body.get("code", "")
+            mode = body.get("mode", "exec")
+            timeout = float(body.get("timeout", 60.0))
+            if mode not in ("exec", "eval"):
+                self._send_json(400, {"ok": False, "error": "mode must be 'exec' or 'eval'"})
+                return
+            if not isinstance(code, str) or not code.strip():
+                self._send_json(400, {"ok": False, "error": "Missing non-empty 'code'"})
+                return
+
+            resp = ctrl.submit_kernel_job(
+                {"action": mode, "code": code},
+                timeout=max(1.0, min(timeout, 3600.0)),
+            )
+            self._send_json(200, resp)
+            return
+
+        self._send_json(404, {"ok": False, "error": "Not found: %s" % self.path})
+
+
+class _PendingJob(object):
+    def __init__(self, req_id, payload, timeout):
+        self.req_id = req_id
+        self.payload = payload
+        self.timeout = timeout
+        self.req_file = os.path.join(IPC_DIR, "req_%s.json" % req_id)
+        self.resp_file = os.path.join(IPC_DIR, "resp_%s.json" % req_id)
+        self.event = threading.Event()
+        self.response = None
+        self.dispatched_at = None
+
+
+class AIBridgeController(FXObject):
+    _BASE_ID = getattr(FXObject, "ID_LAST", 1000)
+    [
+        ID_START,
+        ID_STOP,
+        ID_INFO,
+        ID_POLL,
+        ID_AUTOSTART,
+    ] = list(range(_BASE_ID, _BASE_ID + 5))
+
+    def __init__(self):
+        FXObject.__init__(self)
+        FXMAPFUNC(self, SEL_COMMAND, self.ID_START, AIBridgeController.onCmdStart)
+        FXMAPFUNC(self, SEL_COMMAND, self.ID_STOP, AIBridgeController.onCmdStop)
+        FXMAPFUNC(self, SEL_COMMAND, self.ID_INFO, AIBridgeController.onCmdInfo)
+        FXMAPFUNC(self, SEL_TIMEOUT, self.ID_POLL, AIBridgeController.onTimeoutPoll)
+        FXMAPFUNC(self, SEL_TIMEOUT, self.ID_AUTOSTART, AIBridgeController.onTimeoutAutoStart)
+
+        self.running = False
+        self.port = None
+        self.token = ""
+        self._httpd = None
+        self._thread = None
+        self._poll_timer = None
+        self._autostart_timer = None
+        self._stop_requested = False
+        self._job_queue = queue.Queue()
+        self._inflight = None
+        self._started_at = None
+
+    def schedule_autostart(self):
+        try:
+            self._autostart_timer = getAFXApp().addTimeout(
+                AUTOSTART_DELAY_MS, self, self.ID_AUTOSTART
+            )
+        except Exception as exc:
+            _write_msg("Autostart timer failed: %s" % exc)
+
+    def onTimeoutAutoStart(self, sender, sel, ptr):
+        self._autostart_timer = None
+        if not self.running:
+            self.start_server(silent=True)
+        return 1
+
+    def onCmdStart(self, sender, sel, ptr):
+        if self.running:
+            self.show_info_dialog("AI Bridge is already running.")
+        else:
+            ok, msg = self.start_server(silent=False)
+            if not ok:
+                try:
+                    showAFXErrorDialog(getAFXApp().getAFXMainWindow(), msg)
+                except Exception:
+                    _write_msg(msg)
+        return 1
+
+    def onCmdStop(self, sender, sel, ptr):
+        if not self.running:
+            _write_msg("Bridge is not running.")
+        else:
+            self.stop_server()
+        return 1
+
+    def onCmdInfo(self, sender, sel, ptr):
+        self.show_info_dialog()
+        return 1
+
+    def show_info_dialog(self, header=None):
+        lines = []
+        if header:
+            lines.append(header)
+            lines.append("")
+        if self.running:
+            lines.append("Status: RUNNING (Non-blocking GUI Plugin)")
+            lines.append("URL: http://%s:%d" % (HOST, self.port))
+            lines.append("OpenAPI: http://%s:%d/openapi.json" % (HOST, self.port))
+            lines.append("Session file: %s" % SESSION_FILE)
+            lines.append("Client CLI: %s" % CLIENT_SCRIPT)
+            lines.append("Started at: %s" % self._started_at)
+        else:
+            lines.append("Status: STOPPED")
+            lines.append("Click Plug-ins -> AI Bridge -> Start Server to start.")
+        text = "\n".join(lines)
+        _write_msg(text.replace("\n", " | "))
+        try:
+            showAFXInformationDialog(getAFXApp().getAFXMainWindow(), text)
+        except Exception:
+            pass
+
+    def _write_session_files(self):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        os.makedirs(IPC_DIR, exist_ok=True)
+        meta = {
+            "plugin": "abaqus-ai-bridge",
+            "version": PLUGIN_VERSION,
+            "mode": "gui_plugin",
+            "host": HOST,
+            "port": self.port,
+            "url": "http://%s:%d" % (HOST, self.port),
+            "openapi_url": "http://%s:%d/openapi.json" % (HOST, self.port),
+            "token": self.token,
+            "gui_pid": os.getpid(),
+            "started_at": self._started_at,
+            "client_script": CLIENT_SCRIPT,
+            "endpoints": ["/ping", "/openapi.json", "/status", "/exec", "/reset", "/stop"],
+        }
+        with open(SESSION_FILE, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        if MIRROR_SESSION_FILE:
+            try:
+                mirror_dir = os.path.dirname(MIRROR_SESSION_FILE)
+                if mirror_dir:
+                    os.makedirs(mirror_dir, exist_ok=True)
+                with open(MIRROR_SESSION_FILE, "w", encoding="utf-8") as f:
+                    json.dump(meta, f, indent=2)
+            except Exception:
+                pass
+
+    def _remove_session_files(self):
+        targets = [SESSION_FILE]
+        if MIRROR_SESSION_FILE:
+            targets.append(MIRROR_SESSION_FILE)
+        for p in targets:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+    def _cleanup_ipc_dir(self):
+        if not os.path.isdir(IPC_DIR):
+            return
+        for name in os.listdir(IPC_DIR):
+            if name.startswith(("req_", "resp_")):
+                try:
+                    os.remove(os.path.join(IPC_DIR, name))
+                except Exception:
+                    pass
+
+    def start_server(self, silent=False):
+        if self.running:
+            return True, "Already running"
+
+        os.makedirs(STATE_DIR, exist_ok=True)
+        os.makedirs(IPC_DIR, exist_ok=True)
+        self._cleanup_ipc_dir()
+
+        self.token = secrets.token_hex(16)
+        self._stop_requested = False
+        self._inflight = None
+
+        httpd = None
+        bound_port = None
+        last_err = None
+        for port in PORT_RANGE:
+            try:
+                httpd = _BridgeHTTPServer((HOST, port), self)
+                bound_port = port
+                break
+            except OSError as exc:
+                last_err = exc
+
+        if httpd is None:
+            msg = "Failed to bind any port in %s: %s" % (list(PORT_RANGE), last_err)
+            _write_msg(msg)
+            return False, msg
+
+        self._httpd = httpd
+        self.port = bound_port
+        self.running = True
+        self._started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        self._write_session_files()
+
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever,
+            kwargs={"poll_interval": 0.2},
+            name="AbaqusAIBridgeHTTP",
+            daemon=True,
+        )
+        self._thread.start()
+
+        self._poll_timer = getAFXApp().addTimeout(POLL_INTERVAL_MS, self, self.ID_POLL)
+
+        _write_msg(
+            "Started at http://%s:%d (non-blocking GUI plugin). Session: %s"
+            % (HOST, self.port, SESSION_FILE)
+        )
+        if not silent:
+            self.show_info_dialog("AI Bridge started successfully.")
+        return True, "Started"
+
+    def request_stop(self):
+        self._stop_requested = True
+
+    def stop_server(self):
+        if not self.running:
+            return
+        self.running = False
+        self._stop_requested = False
+
+        if self._poll_timer is not None:
+            try:
+                getAFXApp().removeTimeout(self._poll_timer)
+            except Exception:
+                pass
+            self._poll_timer = None
+
+        if self._inflight is not None:
+            self._inflight.response = {"ok": False, "error": "Bridge stopped before job completed"}
+            self._inflight.event.set()
+            self._inflight = None
+
+        while not self._job_queue.empty():
+            try:
+                job = self._job_queue.get_nowait()
+                job.response = {"ok": False, "error": "Bridge stopped before job started"}
+                job.event.set()
+            except queue.Empty:
+                break
+
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
+            def _close_srv(srv):
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+            threading.Thread(target=_close_srv, args=(httpd,), daemon=True).start()
+
+        self._remove_session_files()
+        self._cleanup_ipc_dir()
+        _write_msg("Bridge stopped cleanly.")
+
+    def submit_kernel_job(self, payload, timeout=60.0):
+        if not self.running:
+            return {"ok": False, "error": "Bridge is not running"}
+        req_id = uuid.uuid4().hex
+        job = _PendingJob(req_id, payload, timeout)
+        try:
+            with open(job.req_file, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+        except Exception as exc:
+            return {"ok": False, "error": "Failed to write IPC request: %s" % exc}
+
+        self._job_queue.put(job)
+        finished = job.event.wait(timeout=timeout + 2.0)
+        if not finished:
+            return {"ok": False, "error": "Timed out waiting for Abaqus kernel response (%.1fs)" % timeout}
+        return job.response or {"ok": False, "error": "Empty response from kernel"}
+
+    def _cleanup_job_files(self, job):
+        for p in (job.req_file, job.resp_file, job.resp_file + ".tmp"):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+    def _dispatch_to_kernel(self, job):
+        job.dispatched_at = time.time()
+        cmd = (
+            "import sys; "
+            "sys.path.insert(0, %r) if %r not in sys.path else None; "
+            "import abaqus_ai_bridge_kernel; "
+            "abaqus_ai_bridge_kernel.handle_request(%r, %r)"
+        ) % (PLUGIN_DIR, PLUGIN_DIR, job.req_file, job.resp_file)
+
+        action = job.payload.get("action", "exec")
+        if action in ("exec", "eval"):
+            preview = job.payload.get("code", "").strip().splitlines()[0][:70]
+            _write_msg("Kernel %s: %s" % (action, preview))
+
+        try:
+            sendCommand(cmd)
+        except Exception as exc:
+            job.response = {"ok": False, "error": "sendCommand failed: %s" % exc}
+            self._cleanup_job_files(job)
+            job.event.set()
+            return False
+        return True
+
+    def onTimeoutPoll(self, sender, sel, ptr):
+        self._poll_timer = None
+        if self._stop_requested:
+            self.stop_server()
+            return 1
+        if not self.running:
+            return 1
+
+        try:
+            if self._inflight is not None:
+                job = self._inflight
+                if os.path.exists(job.resp_file):
+                    try:
+                        with open(job.resp_file, "r", encoding="utf-8") as f:
+                            job.response = json.load(f)
+                    except Exception as exc:
+                        job.response = {"ok": False, "error": "Failed to read kernel response: %s" % exc}
+                    self._cleanup_job_files(job)
+                    self._inflight = None
+                    job.event.set()
+                elif (time.time() - job.dispatched_at) > job.timeout:
+                    job.response = {
+                        "ok": False,
+                        "error": "Kernel execution exceeded timeout (%.1fs)" % job.timeout,
+                    }
+                    self._cleanup_job_files(job)
+                    self._inflight = None
+                    job.event.set()
+
+            if self._inflight is None and not self._job_queue.empty():
+                try:
+                    next_job = self._job_queue.get_nowait()
+                except queue.Empty:
+                    next_job = None
+                if next_job is not None:
+                    if self._dispatch_to_kernel(next_job):
+                        self._inflight = next_job
+        except Exception as exc:
+            _write_msg("Poll error: %s" % exc)
+        finally:
+            if self.running and not self._stop_requested:
+                self._poll_timer = getAFXApp().addTimeout(POLL_INTERVAL_MS, self, self.ID_POLL)
+
+        return 1
+
+
+# Keep module-level global reference so FXObject C++ pointer is never garbage-collected.
+_BRIDGE_CONTROLLER = AIBridgeController()
+
+toolset = getAFXApp().getAFXMainWindow().getPluginToolset()
+
+toolset.registerGuiMenuButton(
+    object=_BRIDGE_CONTROLLER,
+    messageId=AIBridgeController.ID_START,
+    buttonText="AI Bridge|Start Server",
+    applicableModules=ALL,
+    version=PLUGIN_VERSION,
+    author="Abaqus AI Bridge",
+    description="Start the model-agnostic local HTTP AI Bridge server (127.0.0.1:18765).",
+)
+
+toolset.registerGuiMenuButton(
+    object=_BRIDGE_CONTROLLER,
+    messageId=AIBridgeController.ID_STOP,
+    buttonText="AI Bridge|Stop Server",
+    applicableModules=ALL,
+    version=PLUGIN_VERSION,
+    author="Abaqus AI Bridge",
+    description="Stop the local HTTP AI Bridge server.",
+)
+
+toolset.registerGuiMenuButton(
+    object=_BRIDGE_CONTROLLER,
+    messageId=AIBridgeController.ID_INFO,
+    buttonText="AI Bridge|Show Connection Info...",
+    applicableModules=ALL,
+    version=PLUGIN_VERSION,
+    author="Abaqus AI Bridge",
+    description="Show current AI Bridge connection URL, session file path, and status.",
+)
+
+# Auto-start cleanly shortly after Abaqus/CAE finishes launching.
+_log_file("Plugin registered successfully (GUI PID=%d)." % os.getpid())
+_BRIDGE_CONTROLLER.schedule_autostart()
+
+try:
+    addExitCallback(lambda: _BRIDGE_CONTROLLER.stop_server())
+except Exception:
+    pass

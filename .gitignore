@@ -1,0 +1,33 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime session tokens & IPC artifacts (never commit secrets)
+session.json
+.bridge_session.json
+plugin.log
+ipc/
+
+# Abaqus temporary/output files
+*.rpy
+*.rpy.*
+*.rec
+*.jnl
+*.log
+*.msg
+*.dat
+*.sta
+*.com
+*.prt
+*.sim
+*.odb
+*.stt
+*.mdl
+*.pac
+*.res
+*.lck
+
+# OS files
+.DS_Store
+Thumbs.db
