@@ -11,10 +11,13 @@ Usage:
     python abaqus_ai_client.py [--timeout SEC] exec "print(list(mdb.models.keys()))"
     python abaqus_ai_client.py [--timeout SEC] eval "list(mdb.models.keys())"
     python abaqus_ai_client.py [--timeout SEC] exec-file path/to/script.py
+    python abaqus_ai_client.py screenshot [output.png]
+    python abaqus_ai_client.py jobs [job_name]
     python abaqus_ai_client.py reset
     python abaqus_ai_client.py stop
 """
 
+import base64
 import json
 import os
 import sys
@@ -165,6 +168,29 @@ def main():
                 "/exec",
                 payload={"code": code, "mode": "exec", "timeout": exec_timeout},
                 timeout=http_timeout,
+            )
+        elif cmd == "screenshot":
+            out_path = os.path.abspath(args[1]) if len(args) >= 2 else None
+            res = request(
+                "POST",
+                "/screenshot",
+                payload={"output_path": out_path, "timeout": timeout_override or 30.0},
+                timeout=max((timeout_override or 30.0) + 5.0, 15.0),
+            )
+            b64 = res.get("image_base64")
+            if res.get("ok") and out_path and b64 and not os.path.isfile(out_path):
+                with open(out_path, "wb") as f:
+                    f.write(base64.b64decode(b64))
+                res["path"] = out_path
+            if b64:
+                res["image_base64"] = f"<{len(b64)} base64 chars omitted>"
+        elif cmd == "jobs":
+            job_name = args[1] if len(args) >= 2 else None
+            res = request(
+                "POST",
+                "/job_status",
+                payload={"job_name": job_name, "tail_lines": 40},
+                timeout=timeout_override or 25.0,
             )
         else:
             sys.stderr.write(f"Unknown command: {cmd}\n")

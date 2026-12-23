@@ -29,7 +29,7 @@ from abaqusConstants import ALL
 from abaqusGui import *
 
 PLUGIN_NAME = "Abaqus AI Bridge"
-PLUGIN_VERSION = "1.1.1"
+PLUGIN_VERSION = "1.2.0"
 HOST = "127.0.0.1"
 PORT_RANGE = range(18765, 18776)
 POLL_INTERVAL_MS = 50
@@ -149,6 +149,52 @@ def _build_openapi_spec(port):
                     "responses": {"200": {"description": "Namespace reset"}},
                 }
             },
+            "/screenshot": {
+                "post": {
+                    "summary": "Capture the active Abaqus/CAE 3D viewport as PNG (base64 + optional file save)",
+                    "security": [{"BridgeToken": []}],
+                    "requestBody": {
+                        "required": False,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "viewport": {"type": "string", "description": "Viewport name (defaults to current viewport)"},
+                                        "output_path": {"type": "string", "description": "Optional local PNG output path"},
+                                        "width": {"type": "integer", "description": "Optional PNG width (200-4096)"},
+                                        "height": {"type": "integer", "description": "Optional PNG height (200-4096)"},
+                                        "fit_view": {"type": "boolean", "default": False},
+                                        "timeout": {"type": "number", "default": 30},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "Base64 PNG image and metadata"}},
+                }
+            },
+            "/job_status": {
+                "post": {
+                    "summary": "Inspect Abaqus jobs, statuses, .sta progress, and .msg/.dat diagnostics",
+                    "security": [{"BridgeToken": []}],
+                    "requestBody": {
+                        "required": False,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "job_name": {"type": "string", "description": "Optional job name to inspect .sta/.msg/.dat files"},
+                                        "tail_lines": {"type": "integer", "default": 40},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "Job status and log diagnostics JSON"}},
+                }
+            },
             "/stop": {
                 "post": {
                     "summary": "Stop the local bridge HTTP server",
@@ -261,6 +307,13 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, resp)
             return
 
+        if self.path == "/jobs":
+            if not self._check_auth():
+                return
+            resp = ctrl.submit_kernel_job({"action": "job_status"}, timeout=20.0)
+            self._send_json(200, resp)
+            return
+
         self._send_json(404, {"ok": False, "error": "Not found: %s" % self.path})
 
     def do_POST(self):
@@ -277,6 +330,52 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
 
         if self.path == "/reset":
             resp = ctrl.submit_kernel_job({"action": "reset"}, timeout=15.0)
+            self._send_json(200, resp)
+            return
+
+        if self.path == "/screenshot":
+            try:
+                body = self._read_json()
+            except _RequestError as exc:
+                self._send_json(exc.status_code, {"ok": False, "error": exc.message})
+                return
+            try:
+                timeout = float(body.get("timeout", 30.0))
+            except (TypeError, ValueError):
+                self._send_json(400, {"ok": False, "error": "Invalid 'timeout': must be a number"})
+                return
+            if not (timeout > 0):
+                self._send_json(400, {"ok": False, "error": "Invalid 'timeout': must be > 0"})
+                return
+            payload = {
+                "action": "screenshot",
+                "viewport": body.get("viewport"),
+                "output_path": body.get("output_path"),
+                "width": body.get("width"),
+                "height": body.get("height"),
+                "fit_view": bool(body.get("fit_view", False)),
+            }
+            resp = ctrl.submit_kernel_job(payload, timeout=max(5.0, min(timeout, 300.0)))
+            self._send_json(200, resp)
+            return
+
+        if self.path == "/job_status":
+            try:
+                body = self._read_json()
+            except _RequestError as exc:
+                self._send_json(exc.status_code, {"ok": False, "error": exc.message})
+                return
+            try:
+                tail_lines = int(body.get("tail_lines", 40))
+            except (TypeError, ValueError):
+                self._send_json(400, {"ok": False, "error": "Invalid 'tail_lines': must be an integer"})
+                return
+            payload = {
+                "action": "job_status",
+                "job_name": body.get("job_name"),
+                "tail_lines": max(1, min(tail_lines, 200)),
+            }
+            resp = ctrl.submit_kernel_job(payload, timeout=20.0)
             self._send_json(200, resp)
             return
 
@@ -431,7 +530,17 @@ class AIBridgeController(FXObject):
             "gui_pid": os.getpid(),
             "started_at": self._started_at,
             "client_script": CLIENT_SCRIPT,
-            "endpoints": ["/ping", "/openapi.json", "/status", "/exec", "/reset", "/stop"],
+            "endpoints": [
+                "/ping",
+                "/openapi.json",
+                "/status",
+                "/exec",
+                "/screenshot",
+                "/job_status",
+                "/jobs",
+                "/reset",
+                "/stop",
+            ],
         }
         with open(SESSION_FILE, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
@@ -470,7 +579,7 @@ class AIBridgeController(FXObject):
         if not os.path.isdir(IPC_DIR):
             return
         for name in os.listdir(IPC_DIR):
-            if name.startswith(("req_", "resp_")):
+            if name.startswith(("req_", "resp_", "shot_")):
                 try:
                     os.remove(os.path.join(IPC_DIR, name))
                 except Exception:
