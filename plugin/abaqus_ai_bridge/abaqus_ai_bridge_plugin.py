@@ -29,7 +29,7 @@ from abaqusConstants import ALL
 from abaqusGui import *
 
 PLUGIN_NAME = "Abaqus AI Bridge"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 HOST = "127.0.0.1"
 PORT_RANGE = range(18765, 18776)
 POLL_INTERVAL_MS = 50
@@ -237,10 +237,8 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _check_host(self):
-        """Reject non-loopback Host headers to prevent browser DNS rebinding."""
+        """Reject missing or non-loopback Host headers to prevent browser DNS rebinding."""
         host_hdr = (self.headers.get("Host") or "").strip().lower()
-        if not host_hdr:
-            return True
         port = self.server.controller.port
         allowed = {
             "127.0.0.1",
@@ -251,7 +249,7 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             "[::1]:%s" % port,
         }
         if host_hdr not in allowed:
-            self._send_json(403, {"ok": False, "error": "Forbidden Host header: %s" % host_hdr})
+            self._send_json(403, {"ok": False, "error": "Forbidden Host header: %r" % (host_hdr,)})
             return False
         return True
 
@@ -339,8 +337,9 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             except _RequestError as exc:
                 self._send_json(exc.status_code, {"ok": False, "error": exc.message})
                 return
+            raw_to = body.get("timeout")
             try:
-                timeout = float(body.get("timeout", 30.0))
+                timeout = 30.0 if raw_to is None else float(raw_to)
             except (TypeError, ValueError):
                 self._send_json(400, {"ok": False, "error": "Invalid 'timeout': must be a number"})
                 return
@@ -353,7 +352,7 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
                 "output_path": body.get("output_path"),
                 "width": body.get("width"),
                 "height": body.get("height"),
-                "fit_view": bool(body.get("fit_view", False)),
+                "fit_view": bool(body.get("fit_view") or False),
             }
             resp = ctrl.submit_kernel_job(payload, timeout=max(5.0, min(timeout, 300.0)))
             self._send_json(200, resp)
@@ -365,8 +364,9 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             except _RequestError as exc:
                 self._send_json(exc.status_code, {"ok": False, "error": exc.message})
                 return
+            raw_tl = body.get("tail_lines")
             try:
-                tail_lines = int(body.get("tail_lines", 40))
+                tail_lines = 40 if raw_tl is None else int(raw_tl)
             except (TypeError, ValueError):
                 self._send_json(400, {"ok": False, "error": "Invalid 'tail_lines': must be an integer"})
                 return
@@ -387,9 +387,11 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             code = body.get("code", "")
-            mode = body.get("mode", "exec")
+            raw_mode = body.get("mode")
+            mode = "exec" if raw_mode is None else raw_mode
+            raw_to = body.get("timeout")
             try:
-                timeout = float(body.get("timeout", 60.0))
+                timeout = 60.0 if raw_to is None else float(raw_to)
             except (TypeError, ValueError):
                 self._send_json(400, {"ok": False, "error": "Invalid 'timeout': must be a number"})
                 return

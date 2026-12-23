@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 
 SERVER_NAME = "abaqus-ai-bridge"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.2.1"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 DEFAULT_SESSION_CANDIDATES = [
@@ -224,8 +224,10 @@ def _handle_tool_call(name, arguments):
         code = args.get("code", "")
         if not isinstance(code, str) or not code.strip():
             return {"content": [{"type": "text", "text": "Error: 'code' must be a non-empty string."}], "isError": True}
-        mode = args.get("mode", "exec")
-        timeout = float(args.get("timeout", 60.0))
+        raw_mode = args.get("mode")
+        mode = "exec" if raw_mode is None else raw_mode
+        raw_timeout = args.get("timeout")
+        timeout = 60.0 if raw_timeout is None else float(raw_timeout)
         timeout = max(1.0, min(timeout, 3600.0))
         res = _bridge_request(
             "POST",
@@ -244,7 +246,7 @@ def _handle_tool_call(name, arguments):
             "output_path": args.get("output_path"),
             "width": args.get("width"),
             "height": args.get("height"),
-            "fit_view": bool(args.get("fit_view", False)),
+            "fit_view": bool(args.get("fit_view") or False),
             "timeout": 30.0,
         }
         res = _bridge_request("POST", "/screenshot", payload=payload, timeout=35.0)
@@ -264,9 +266,11 @@ def _handle_tool_call(name, arguments):
         return {"content": content}
 
     if name == "abaqus_job_monitor":
+        raw_tail = args.get("tail_lines")
+        tail_lines = 40 if raw_tail is None else int(raw_tail)
         payload = {
             "job_name": args.get("job_name"),
-            "tail_lines": int(args.get("tail_lines", 40)),
+            "tail_lines": max(1, min(tail_lines, 200)),
         }
         res = _bridge_request("POST", "/job_status", payload=payload, timeout=25.0)
         return {

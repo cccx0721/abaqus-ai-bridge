@@ -18,6 +18,22 @@ import uuid
 
 _EXEC_NS = None
 MAX_SCREENSHOT_BYTES = 15 * 1024 * 1024  # 15 MB safety limit
+MAX_OUTPUT_CHARS = 256 * 1024            # 256 KB stdout/stderr cap
+
+
+def _truncate_output(text):
+    if len(text) <= MAX_OUTPUT_CHARS:
+        return text
+    omitted = len(text) - MAX_OUTPUT_CHARS
+    return text[:MAX_OUTPUT_CHARS] + ("\n...[truncated %d chars]" % omitted)
+
+
+def _is_safe_job_name(name):
+    if not isinstance(name, str) or not name or len(name) > 200:
+        return False
+    if any(ch in name for ch in ("/", "\\", ":", "\x00")) or ".." in name:
+        return False
+    return os.path.basename(name) == name
 
 
 def _init_namespace(force_reset=False):
@@ -233,8 +249,14 @@ def _extract_diagnostics(path, max_items=30):
 def _collect_job_status(ns, req):
     mdb_obj = ns.get("mdb")
     cwd = os.getcwd()
-    tail_lines = max(1, min(int(req.get("tail_lines", 40)), 200))
+    raw_tail = req.get("tail_lines")
+    tail_lines = max(1, min(40 if raw_tail is None else int(raw_tail), 200))
     job_name = req.get("job_name")
+    if job_name is not None and not _is_safe_job_name(job_name):
+        return {
+            "ok": False,
+            "error": "Invalid job_name: must not contain path separators or '..'.",
+        }
 
     jobs_summary = {}
     if mdb_obj is not None:
@@ -340,8 +362,8 @@ def handle_request(req_file, resp_file):
             except Exception:
                 response["ok"] = False
                 response["error"] = traceback.format_exc()
-            response["stdout"] = buf_out.getvalue()
-            response["stderr"] = buf_err.getvalue()
+            response["stdout"] = _truncate_output(buf_out.getvalue())
+            response["stderr"] = _truncate_output(buf_err.getvalue())
         else:
             response["error"] = "Unknown action: %s" % action
     except Exception:
