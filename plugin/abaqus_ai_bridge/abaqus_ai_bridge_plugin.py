@@ -9,19 +9,24 @@ Features:
     - Model-agnostic local REST API (http://127.0.0.1:18765) usable by any AI
       assistant (Antigravity, ChatGPT, Claude, Codex, Cursor, custom Python).
     - Non-blocking GUI: background HTTP thread + FOX main-thread timer dispatching
-      discrete commands via sendCommand(...) so the 3D Viewport and Model Tree
-      update immediately and the GUI remains 100% interactive.
+      discrete commands via sendCommand(..., writeToReplay=False) so the 3D Viewport
+      and Model Tree update immediately, abaqus.rpy stays clean, and the GUI remains
+      100% interactive.
+    - Multi-instance safe: per-instance session tracking in ~/.abaqus_ai_bridge/sessions/
+      with automatic session.json failover when closing one of multiple Abaqus windows.
     - Self-describing OpenAPI 3.0 spec at GET /openapi.json.
-    - Per-session random token stored in ~/.abaqus_ai_bridge/session.json.
 """
 
 import atexit
+import inspect
 import json
 import os
 import queue
 import secrets
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -29,16 +34,18 @@ from abaqusConstants import ALL
 from abaqusGui import *
 
 PLUGIN_NAME = "Abaqus AI Bridge"
-PLUGIN_VERSION = "1.2.1"
+PLUGIN_VERSION = "1.3.0"
 HOST = "127.0.0.1"
 PORT_RANGE = range(18765, 18776)
 POLL_INTERVAL_MS = 50
 AUTOSTART_DELAY_MS = 1500
 MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MB request body cap
 MAX_LOG_BYTES = 1 * 1024 * 1024    # 1 MB log rotation threshold
+STALE_IPC_AGE_SEC = 3600           # Clean foreign-PID crashed IPC leftovers older than 1h
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".abaqus_ai_bridge")
+SESSIONS_DIR = os.path.join(STATE_DIR, "sessions")
 IPC_DIR = os.path.join(STATE_DIR, "ipc")
 SESSION_FILE = os.path.join(STATE_DIR, "session.json")
 CLIENT_SCRIPT = os.path.join(STATE_DIR, "abaqus_ai_client.py")
@@ -76,6 +83,62 @@ def _write_msg(text):
         print(line)
     except Exception:
         pass
+
+
+def _write_atomic_json(path, payload):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = "%s.%d.%s.tmp" % (path, os.getpid(), uuid.uuid4().hex[:8])
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def _probe_bridge_alive(host, port, expected_pid=None, timeout=0.25):
+    """Verify whether another local Abaqus AI Bridge instance is still alive on host:port."""
+    url = "http://%s:%s/ping" % (host, port)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not (isinstance(data, dict) and data.get("ok") and data.get("plugin") == "abaqus-ai-bridge"):
+            return False
+        if expected_pid is not None and data.get("gui_pid") != expected_pid:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _call_send_command(cmd):
+    """
+    Dispatch a kernel Python command without polluting abaqus.rpy (writeToReplay=False),
+    while staying compatible with single-argument test mocks.
+    """
+    supports_replay_kw = True
+    try:
+        sig = inspect.signature(sendCommand)
+        params = sig.parameters
+        supports_replay_kw = (
+            "writeToReplay" in params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        supports_replay_kw = True
+
+    if supports_replay_kw:
+        sendCommand(cmd, writeToReplay=False)
+    else:
+        sendCommand(cmd)
 
 
 def _build_openapi_spec(port):
@@ -176,7 +239,7 @@ def _build_openapi_spec(port):
             },
             "/job_status": {
                 "post": {
-                    "summary": "Inspect Abaqus jobs, statuses, .sta progress, and .msg/.dat diagnostics",
+                    "summary": "Inspect Abaqus jobs, statuses, .log/.sta progress, and .log/.msg/.dat diagnostics",
                     "security": [{"BridgeToken": []}],
                     "requestBody": {
                         "required": False,
@@ -185,7 +248,7 @@ def _build_openapi_spec(port):
                                 "schema": {
                                     "type": "object",
                                     "properties": {
-                                        "job_name": {"type": "string", "description": "Optional job name to inspect .sta/.msg/.dat files"},
+                                        "job_name": {"type": "string", "description": "Optional job name to inspect .log/.sta/.msg/.dat files"},
                                         "tail_lines": {"type": "integer", "default": 40},
                                     },
                                 }
@@ -230,11 +293,21 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, code, payload):
         body = json.dumps(payload, ensure_ascii=False, default=repr).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            # Client disconnected before reading the response (e.g. cancelled HTTP call)
+            pass
+
+    def _normalized_path(self):
+        raw = urllib.parse.urlsplit(self.path).path or "/"
+        if len(raw) > 1 and raw.endswith("/"):
+            raw = raw.rstrip("/")
+        return raw
 
     def _check_host(self):
         """Reject missing or non-loopback Host headers to prevent browser DNS rebinding."""
@@ -283,7 +356,8 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
         if not self._check_host():
             return
         ctrl = self.server.controller
-        if self.path == "/ping":
+        path = self._normalized_path()
+        if path == "/ping":
             self._send_json(200, {
                 "ok": True,
                 "plugin": "abaqus-ai-bridge",
@@ -294,25 +368,25 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             })
             return
 
-        if self.path == "/openapi.json":
+        if path == "/openapi.json":
             self._send_json(200, _build_openapi_spec(ctrl.port))
             return
 
-        if self.path == "/status":
+        if path == "/status":
             if not self._check_auth():
                 return
             resp = ctrl.submit_kernel_job({"action": "status"}, timeout=20.0)
             self._send_json(200, resp)
             return
 
-        if self.path == "/jobs":
+        if path == "/jobs":
             if not self._check_auth():
                 return
             resp = ctrl.submit_kernel_job({"action": "job_status"}, timeout=20.0)
             self._send_json(200, resp)
             return
 
-        self._send_json(404, {"ok": False, "error": "Not found: %s" % self.path})
+        self._send_json(404, {"ok": False, "error": "Not found: %s" % path})
 
     def do_POST(self):
         if not self._check_host():
@@ -320,18 +394,19 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
         ctrl = self.server.controller
+        path = self._normalized_path()
 
-        if self.path == "/stop":
+        if path == "/stop":
             ctrl.request_stop()
             self._send_json(200, {"ok": True, "message": "Bridge stopping"})
             return
 
-        if self.path == "/reset":
+        if path == "/reset":
             resp = ctrl.submit_kernel_job({"action": "reset"}, timeout=15.0)
             self._send_json(200, resp)
             return
 
-        if self.path == "/screenshot":
+        if path == "/screenshot":
             try:
                 body = self._read_json()
             except _RequestError as exc:
@@ -358,7 +433,7 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, resp)
             return
 
-        if self.path == "/job_status":
+        if path == "/job_status":
             try:
                 body = self._read_json()
             except _RequestError as exc:
@@ -379,7 +454,7 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, resp)
             return
 
-        if self.path == "/exec":
+        if path == "/exec":
             try:
                 body = self._read_json()
             except _RequestError as exc:
@@ -412,20 +487,23 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, resp)
             return
 
-        self._send_json(404, {"ok": False, "error": "Not found: %s" % self.path})
+        self._send_json(404, {"ok": False, "error": "Not found: %s" % path})
 
 
 class _PendingJob(object):
     def __init__(self, req_id, payload, timeout):
+        my_pid = os.getpid()
         self.req_id = req_id
         self.payload = payload
         self.timeout = timeout
-        self.req_file = os.path.join(IPC_DIR, "req_%s.json" % req_id)
-        self.resp_file = os.path.join(IPC_DIR, "resp_%s.json" % req_id)
+        self.created_at = time.time()
+        self.req_file = os.path.join(IPC_DIR, "req_%d_%s.json" % (my_pid, req_id))
+        self.resp_file = os.path.join(IPC_DIR, "resp_%d_%s.json" % (my_pid, req_id))
         self.event = threading.Event()
         self.response = None
         self.dispatched_at = None
         self.cancelled = False
+        self.timed_out = False
 
 
 class AIBridgeController(FXObject):
@@ -456,6 +534,9 @@ class AIBridgeController(FXObject):
         self._stop_requested = False
         self._job_queue = queue.Queue()
         self._inflight = None
+        self._active_job = None
+        self._stale_jobs = []
+        self._instance_session_file = None
         self._started_at = None
 
     def schedule_autostart(self):
@@ -517,9 +598,55 @@ class AIBridgeController(FXObject):
         except Exception:
             pass
 
+    def _find_other_live_session(self):
+        """Scan ~/.abaqus_ai_bridge/sessions/ for another live Abaqus window and prune dead entries."""
+        if not os.path.isdir(SESSIONS_DIR):
+            return None
+        my_pid = os.getpid()
+        candidates = []
+        for name in os.listdir(SESSIONS_DIR):
+            if not (name.startswith("session_") and name.endswith(".json")):
+                continue
+            fpath = os.path.join(SESSIONS_DIR, name)
+            try:
+                mtime = os.path.getmtime(fpath)
+                candidates.append((mtime, fpath))
+            except Exception:
+                pass
+        candidates.sort(reverse=True)
+
+        live_meta = None
+        for _, fpath in candidates:
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+            except Exception:
+                try:
+                    os.remove(fpath)
+                except Exception:
+                    pass
+                continue
+
+            pid = meta.get("gui_pid")
+            port = meta.get("port")
+            host = meta.get("host", HOST)
+            if pid == my_pid and port == self.port:
+                continue
+            if port and _probe_bridge_alive(host, port, expected_pid=pid):
+                if live_meta is None:
+                    live_meta = meta
+            else:
+                try:
+                    os.remove(fpath)
+                except Exception:
+                    pass
+        return live_meta
+
     def _write_session_files(self):
         os.makedirs(STATE_DIR, exist_ok=True)
+        os.makedirs(SESSIONS_DIR, exist_ok=True)
         os.makedirs(IPC_DIR, exist_ok=True)
+        my_pid = os.getpid()
         meta = {
             "plugin": "abaqus-ai-bridge",
             "version": PLUGIN_VERSION,
@@ -529,7 +656,7 @@ class AIBridgeController(FXObject):
             "url": "http://%s:%d" % (HOST, self.port),
             "openapi_url": "http://%s:%d/openapi.json" % (HOST, self.port),
             "token": self.token,
-            "gui_pid": os.getpid(),
+            "gui_pid": my_pid,
             "started_at": self._started_at,
             "client_script": CLIENT_SCRIPT,
             "endpoints": [
@@ -544,60 +671,110 @@ class AIBridgeController(FXObject):
                 "/stop",
             ],
         }
-        with open(SESSION_FILE, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
+        # Prune stale crashed session records from earlier runs
+        self._find_other_live_session()
+
+        self._instance_session_file = os.path.join(
+            SESSIONS_DIR, "session_%d_%d.json" % (self.port, my_pid)
+        )
+        _write_atomic_json(self._instance_session_file, meta)
+        _write_atomic_json(SESSION_FILE, meta)
         if MIRROR_SESSION_FILE:
             try:
-                mirror_dir = os.path.dirname(MIRROR_SESSION_FILE)
-                if mirror_dir:
-                    os.makedirs(mirror_dir, exist_ok=True)
-                with open(MIRROR_SESSION_FILE, "w", encoding="utf-8") as f:
-                    json.dump(meta, f, indent=2)
+                _write_atomic_json(MIRROR_SESSION_FILE, meta)
             except Exception:
                 pass
 
     def _remove_session_files(self):
-        """Remove session file only if it still belongs to this GUI process."""
+        """
+        Remove this instance's session record; if another Abaqus window is still
+        running, seamlessly hand primary session.json back to it instead of leaving
+        the surviving window unreachable.
+        """
+        my_pid = os.getpid()
+        if self._instance_session_file and os.path.exists(self._instance_session_file):
+            try:
+                os.remove(self._instance_session_file)
+            except Exception:
+                pass
+        self._instance_session_file = None
+
+        if os.path.isdir(SESSIONS_DIR):
+            for name in os.listdir(SESSIONS_DIR):
+                if name.endswith("_%d.json" % my_pid):
+                    try:
+                        os.remove(os.path.join(SESSIONS_DIR, name))
+                    except Exception:
+                        pass
+
+        fallback_meta = self._find_other_live_session()
+
         targets = [SESSION_FILE]
         if MIRROR_SESSION_FILE:
             targets.append(MIRROR_SESSION_FILE)
-        my_pid = os.getpid()
+
         for p in targets:
             try:
+                if fallback_meta is not None:
+                    _write_atomic_json(p, fallback_meta)
+                    continue
                 if not os.path.exists(p):
                     continue
                 owner_pid = None
+                owner_port = None
+                owner_host = HOST
                 try:
                     with open(p, "r", encoding="utf-8") as f:
-                        owner_pid = json.load(f).get("gui_pid")
+                        cur = json.load(f)
+                        owner_pid = cur.get("gui_pid")
+                        owner_port = cur.get("port")
+                        owner_host = cur.get("host", HOST)
                 except Exception:
                     owner_pid = my_pid
-                if owner_pid in (None, my_pid):
+                if owner_pid in (None, my_pid) or not (
+                    owner_port and _probe_bridge_alive(owner_host, owner_port, expected_pid=owner_pid)
+                ):
                     os.remove(p)
             except Exception:
                 pass
 
     def _cleanup_ipc_dir(self):
+        """Clean only this GUI PID's IPC files (plus crashed foreign leftovers older than 1h)."""
         if not os.path.isdir(IPC_DIR):
             return
+        my_pid = os.getpid()
+        own_prefixes = (
+            "req_%d_" % my_pid,
+            "resp_%d_" % my_pid,
+            "shot_%d_" % my_pid,
+        )
+        now = time.time()
         for name in os.listdir(IPC_DIR):
-            if name.startswith(("req_", "resp_", "shot_")):
-                try:
-                    os.remove(os.path.join(IPC_DIR, name))
-                except Exception:
-                    pass
+            if not name.startswith(("req_", "resp_", "shot_")):
+                continue
+            fpath = os.path.join(IPC_DIR, name)
+            try:
+                if name.startswith(own_prefixes):
+                    os.remove(fpath)
+                elif (now - os.path.getmtime(fpath)) > STALE_IPC_AGE_SEC:
+                    os.remove(fpath)
+            except Exception:
+                pass
 
     def start_server(self, silent=False):
         if self.running:
             return True, "Already running"
 
         os.makedirs(STATE_DIR, exist_ok=True)
+        os.makedirs(SESSIONS_DIR, exist_ok=True)
         os.makedirs(IPC_DIR, exist_ok=True)
         self._cleanup_ipc_dir()
 
         self.token = secrets.token_hex(16)
         self._stop_requested = False
         self._inflight = None
+        self._active_job = None
+        self._stale_jobs = []
 
         httpd = None
         bound_port = None
@@ -662,6 +839,9 @@ class AIBridgeController(FXObject):
             self._inflight.event.set()
             self._inflight = None
 
+        self._active_job = None
+        self._stale_jobs = []
+
         while not self._job_queue.empty():
             try:
                 job = self._job_queue.get_nowait()
@@ -692,31 +872,62 @@ class AIBridgeController(FXObject):
         req_id = uuid.uuid4().hex
         job = _PendingJob(req_id, payload, timeout)
         try:
-            with open(job.req_file, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False)
+            _write_atomic_json(job.req_file, payload)
         except Exception as exc:
             return {"ok": False, "error": "Failed to write IPC request: %s" % exc}
 
         self._job_queue.put(job)
-        finished = job.event.wait(timeout=timeout + 2.0)
+        wait_margin = min(0.25, max(0.05, timeout * 0.25))
+        finished = job.event.wait(timeout=timeout + wait_margin)
         if not finished:
             # Mark cancelled so onTimeoutPoll never dispatches a ghost job later.
+            job.timed_out = True
             job.cancelled = True
             if job.dispatched_at is None:
                 self._cleanup_job_files(job)
-            return {"ok": False, "error": "Timed out waiting for Abaqus kernel response (%.1fs)" % timeout}
+                active = self._active_job
+                if active is not None and active.dispatched_at is not None:
+                    busy_sec = max(0.0, time.time() - active.dispatched_at)
+                    return {
+                        "ok": False,
+                        "error": (
+                            "Timed out waiting in queue (%.1fs): Abaqus kernel is still busy "
+                            "executing a previous command (running for %.1fs)." % (timeout, busy_sec)
+                        ),
+                    }
+                return {"ok": False, "error": "Timed out waiting in queue for Abaqus kernel (%.1fs)" % timeout}
+            return {
+                "ok": False,
+                "error": "Timed out waiting for Abaqus kernel response (%.1fs)" % timeout,
+            }
         return job.response or {"ok": False, "error": "Empty response from kernel"}
 
     def _cleanup_job_files(self, job):
-        for p in (job.req_file, job.resp_file, job.resp_file + ".tmp"):
+        for p in (
+            job.req_file,
+            job.resp_file,
+            "%s.%d.tmp" % (job.resp_file, os.getpid()),
+            job.resp_file + ".tmp",
+            job.resp_file + ".fallback.tmp",
+        ):
             try:
                 if os.path.exists(p):
                     os.remove(p)
             except Exception:
                 pass
 
+    def _finalize_job_from_file(self, job):
+        try:
+            with open(job.resp_file, "r", encoding="utf-8") as f:
+                job.response = json.load(f)
+        except Exception as exc:
+            job.response = {"ok": False, "error": "Failed to read kernel response: %s" % exc}
+        self._cleanup_job_files(job)
+        job.event.set()
+
     def _dispatch_to_kernel(self, job):
         job.dispatched_at = time.time()
+        self._active_job = job
         cmd = (
             "import sys; "
             "sys.path.insert(0, %r) if %r not in sys.path else None; "
@@ -726,17 +937,33 @@ class AIBridgeController(FXObject):
 
         action = job.payload.get("action", "exec")
         if action in ("exec", "eval"):
-            preview = job.payload.get("code", "").strip().splitlines()[0][:70]
+            lines = job.payload.get("code", "").strip().splitlines()
+            preview = lines[0][:70] if lines else ""
             _write_msg("Kernel %s: %s" % (action, preview))
 
         try:
-            sendCommand(cmd)
-        except Exception as exc:
-            job.response = {"ok": False, "error": "sendCommand failed: %s" % exc}
-            self._cleanup_job_files(job)
-            job.event.set()
-            return False
-        return True
+            _call_send_command(cmd)
+        except BaseException as exc:
+            if os.path.exists(job.resp_file):
+                self._finalize_job_from_file(job)
+            else:
+                job.response = {
+                    "ok": False,
+                    "error": "sendCommand failed (%s): %s" % (type(exc).__name__, exc),
+                }
+                self._cleanup_job_files(job)
+                job.event.set()
+            self._active_job = None
+            return "done"
+
+        # Standard Abaqus sendCommand is synchronous: resp_file is already on disk here.
+        if os.path.exists(job.resp_file):
+            self._finalize_job_from_file(job)
+            self._active_job = None
+            return "done"
+
+        # Fallback for asynchronous test mocks where resp_file lands on a later poll tick.
+        return "inflight"
 
     def onTimeoutPoll(self, sender, sel, ptr):
         self._poll_timer = None
@@ -747,25 +974,35 @@ class AIBridgeController(FXObject):
             return 1
 
         try:
+            if self._stale_jobs:
+                still_stale = []
+                now = time.time()
+                for sjob in self._stale_jobs:
+                    if os.path.exists(sjob.resp_file):
+                        self._cleanup_job_files(sjob)
+                    elif (now - (sjob.dispatched_at or now)) < max(sjob.timeout * 10.0, 600.0):
+                        still_stale.append(sjob)
+                    else:
+                        self._cleanup_job_files(sjob)
+                self._stale_jobs = still_stale
+
             if self._inflight is not None:
                 job = self._inflight
                 if os.path.exists(job.resp_file):
-                    try:
-                        with open(job.resp_file, "r", encoding="utf-8") as f:
-                            job.response = json.load(f)
-                    except Exception as exc:
-                        job.response = {"ok": False, "error": "Failed to read kernel response: %s" % exc}
-                    self._cleanup_job_files(job)
+                    self._finalize_job_from_file(job)
                     self._inflight = None
-                    job.event.set()
+                    self._active_job = None
                 elif (time.time() - job.dispatched_at) > job.timeout:
+                    job.timed_out = True
                     job.cancelled = True
                     job.response = {
                         "ok": False,
                         "error": "Kernel execution exceeded timeout (%.1fs)" % job.timeout,
                     }
-                    self._cleanup_job_files(job)
+                    # Track late async resp_file for cleanup instead of orphaning it on disk
+                    self._stale_jobs.append(job)
                     self._inflight = None
+                    self._active_job = None
                     job.event.set()
 
             while self._inflight is None and not self._job_queue.empty():
@@ -776,7 +1013,18 @@ class AIBridgeController(FXObject):
                 if next_job.cancelled:
                     self._cleanup_job_files(next_job)
                     continue
-                if self._dispatch_to_kernel(next_job):
+                if (time.time() - next_job.created_at) > next_job.timeout:
+                    next_job.timed_out = True
+                    next_job.cancelled = True
+                    next_job.response = {
+                        "ok": False,
+                        "error": "Timed out waiting in queue for Abaqus kernel (%.1fs)" % next_job.timeout,
+                    }
+                    self._cleanup_job_files(next_job)
+                    next_job.event.set()
+                    continue
+                state = self._dispatch_to_kernel(next_job)
+                if state == "inflight":
                     self._inflight = next_job
                     break
         except Exception as exc:

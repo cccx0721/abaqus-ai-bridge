@@ -20,12 +20,15 @@ Usage:
 import base64
 import json
 import os
+import socket
 import sys
 import urllib.error
 import urllib.request
 
+STATE_DIR = os.path.join(os.path.expanduser("~"), ".abaqus_ai_bridge")
+SESSIONS_DIR = os.path.join(STATE_DIR, "sessions")
 DEFAULT_SESSION_CANDIDATES = [
-    os.path.join(os.path.expanduser("~"), ".abaqus_ai_bridge", "session.json"),
+    os.path.join(STATE_DIR, "session.json"),
     os.path.join(os.path.dirname(os.path.abspath(__file__)), ".bridge_session.json"),
 ]
 
@@ -44,32 +47,100 @@ def find_session_file():
     )
 
 
-def load_session():
-    session_path = find_session_file()
-    with open(session_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    data["_session_path"] = session_path
-    return data
+def _probe_fallback_session(opener):
+    if os.environ.get("ABAQUS_BRIDGE_SESSION") or not os.path.isdir(SESSIONS_DIR):
+        return None
+    entries = []
+    for name in os.listdir(SESSIONS_DIR):
+        if name.startswith("session_") and name.endswith(".json"):
+            fpath = os.path.join(SESSIONS_DIR, name)
+            try:
+                entries.append((os.path.getmtime(fpath), fpath))
+            except Exception:
+                pass
+    entries.sort(reverse=True)
+    for _, fpath in entries:
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            host = meta.get("host", "127.0.0.1")
+            port = meta.get("port")
+            if not port or "token" not in meta:
+                continue
+            req = urllib.request.Request(f"http://{host}:{port}/ping", method="GET")
+            with opener.open(req, timeout=0.3) as resp:
+                ping = json.loads(resp.read().decode("utf-8"))
+            if isinstance(ping, dict) and ping.get("ok") and ping.get("plugin") == "abaqus-ai-bridge":
+                meta["_session_path"] = fpath
+                return meta
+        except Exception:
+            continue
+    return None
 
 
-def request(method, path, payload=None, timeout=65):
-    sess = load_session()
+def load_session(opener=None):
+    try:
+        session_path = find_session_file()
+        with open(session_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["_session_path"] = session_path
+        return data
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        if opener is not None:
+            fallback = _probe_fallback_session(opener)
+            if fallback is not None:
+                return fallback
+        raise
+
+
+def _send_http(opener, sess, method, path, payload, timeout):
     url = f"http://{sess['host']}:{sess['port']}{path}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"X-Bridge-Token": sess["token"]}
     if data is not None:
         headers["Content-Type"] = "application/json; charset=utf-8"
-
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with opener.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def request(method, path, payload=None, timeout=65):
     # Bypass system/environment HTTP(S)_PROXY / ALL_PROXY for local loopback calls.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    sess = load_session(opener=opener)
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return _send_http(opener, sess, method, path, payload, timeout)
+    except (TimeoutError, socket.timeout) as exc:
+        raise TimeoutError(
+            f"Request {method} {path} to Abaqus AI Bridge at http://{sess['host']}:{sess['port']} "
+            f"timed out after {timeout:.1f}s.\n"
+            "Abaqus may still be executing a heavy command; try increasing --timeout or check Abaqus/CAE."
+        ) from exc
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code}: {body}") from exc
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise TimeoutError(
+                f"Request {method} {path} to Abaqus AI Bridge at http://{sess['host']}:{sess['port']} "
+                f"timed out after {timeout:.1f}s.\n"
+                "Abaqus may still be executing a heavy command; try increasing --timeout or check Abaqus/CAE."
+            ) from exc
+        fallback = _probe_fallback_session(opener)
+        if fallback is not None and (
+            fallback.get("port") != sess.get("port") or fallback.get("token") != sess.get("token")
+        ):
+            try:
+                return _send_http(opener, fallback, method, path, payload, timeout)
+            except (TimeoutError, socket.timeout) as texc:
+                raise TimeoutError(
+                    f"Request {method} {path} to Abaqus AI Bridge timed out after {timeout:.1f}s."
+                ) from texc
+            except urllib.error.HTTPError as hexc:
+                body = hexc.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"HTTP {hexc.code}: {body}") from hexc
+            except urllib.error.URLError:
+                pass
         raise ConnectionError(
             f"Cannot connect to Abaqus AI Bridge at http://{sess['host']}:{sess['port']} "
             f"({exc.reason}).\n"
@@ -195,7 +266,7 @@ def main():
         else:
             sys.stderr.write(f"Unknown command: {cmd}\n")
             sys.exit(1)
-    except (FileNotFoundError, ConnectionError, RuntimeError) as exc:
+    except (FileNotFoundError, ConnectionError, TimeoutError, RuntimeError, json.JSONDecodeError, OSError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         sys.exit(1)
 

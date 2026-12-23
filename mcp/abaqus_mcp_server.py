@@ -13,16 +13,19 @@ Always bypasses HTTP(S)_PROXY / ALL_PROXY for local loopback requests.
 
 import json
 import os
+import socket
 import sys
 import urllib.error
 import urllib.request
 
 SERVER_NAME = "abaqus-ai-bridge"
-SERVER_VERSION = "1.2.1"
+SERVER_VERSION = "1.3.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
+STATE_DIR = os.path.join(os.path.expanduser("~"), ".abaqus_ai_bridge")
+SESSIONS_DIR = os.path.join(STATE_DIR, "sessions")
 DEFAULT_SESSION_CANDIDATES = [
-    os.path.join(os.path.expanduser("~"), ".abaqus_ai_bridge", "session.json"),
+    os.path.join(STATE_DIR, "session.json"),
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "session.json"),
 ]
 
@@ -53,11 +56,73 @@ def _find_session_file():
     )
 
 
-def _bridge_request(method, path, payload=None, timeout=65.0):
-    session_path = _find_session_file()
-    with open(session_path, "r", encoding="utf-8") as f:
-        sess = json.load(f)
+def _iter_fallback_sessions():
+    """Yield per-instance session metadata from ~/.abaqus_ai_bridge/sessions/ (newest first)."""
+    if os.environ.get("ABAQUS_BRIDGE_SESSION"):
+        return
+    if not os.path.isdir(SESSIONS_DIR):
+        return
+    entries = []
+    for name in os.listdir(SESSIONS_DIR):
+        if name.startswith("session_") and name.endswith(".json"):
+            fpath = os.path.join(SESSIONS_DIR, name)
+            try:
+                entries.append((os.path.getmtime(fpath), fpath))
+            except Exception:
+                pass
+    entries.sort(reverse=True)
+    for _, fpath in entries:
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                yield fpath, json.load(f)
+        except Exception:
+            continue
 
+
+def _probe_and_heal_session(opener):
+    """Find a live fallback Abaqus instance after multi-window close or crash."""
+    for _, meta in _iter_fallback_sessions():
+        host = meta.get("host", "127.0.0.1")
+        port = meta.get("port")
+        if not port or "token" not in meta:
+            continue
+        try:
+            req = urllib.request.Request(f"http://{host}:{port}/ping", method="GET")
+            with opener.open(req, timeout=0.3) as resp:
+                ping = json.loads(resp.read().decode("utf-8"))
+            if isinstance(ping, dict) and ping.get("ok") and ping.get("plugin") == "abaqus-ai-bridge":
+                primary = DEFAULT_SESSION_CANDIDATES[0]
+                tmp = f"{primary}.{os.getpid()}.tmp"
+                try:
+                    os.makedirs(os.path.dirname(primary), exist_ok=True)
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(meta, f, ensure_ascii=False, indent=2)
+                    os.replace(tmp, primary)
+                except Exception:
+                    if os.path.exists(tmp):
+                        try:
+                            os.remove(tmp)
+                        except Exception:
+                            pass
+                return meta
+        except Exception:
+            continue
+    return None
+
+
+def _load_active_session(opener):
+    try:
+        session_path = _find_session_file()
+        with open(session_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        healed = _probe_and_heal_session(opener)
+        if healed is not None:
+            return healed
+        raise
+
+
+def _send_http(opener, sess, method, path, payload, timeout):
     host = sess.get("host", "127.0.0.1")
     port = sess["port"]
     token = sess["token"]
@@ -69,15 +134,48 @@ def _bridge_request(method, path, payload=None, timeout=65.0):
         headers["Content-Type"] = "application/json; charset=utf-8"
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with opener.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _bridge_request(method, path, payload=None, timeout=65.0):
     # Force direct loopback connection; completely immune to system/env proxies.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    sess = _load_active_session(opener)
+    host = sess.get("host", "127.0.0.1")
+    port = sess["port"]
+
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return _send_http(opener, sess, method, path, payload, timeout)
+    except (TimeoutError, socket.timeout) as exc:
+        raise TimeoutError(
+            f"Request {method} {path} to Abaqus AI Bridge (http://{host}:{port}) timed out "
+            f"after {timeout:.1f}s. Abaqus may still be running a heavy operation; retry with "
+            "a larger timeout or check Abaqus/CAE."
+        ) from exc
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"Bridge HTTP {exc.code}: {body}") from exc
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise TimeoutError(
+                f"Request {method} {path} to Abaqus AI Bridge (http://{host}:{port}) timed out "
+                f"after {timeout:.1f}s. Abaqus may still be running a heavy operation; retry with "
+                "a larger timeout or check Abaqus/CAE."
+            ) from exc
+        healed = _probe_and_heal_session(opener)
+        if healed is not None and (healed.get("port") != port or healed.get("token") != sess.get("token")):
+            try:
+                return _send_http(opener, healed, method, path, payload, timeout)
+            except (TimeoutError, socket.timeout) as texc:
+                raise TimeoutError(
+                    f"Request {method} {path} to Abaqus AI Bridge timed out after {timeout:.1f}s."
+                ) from texc
+            except urllib.error.HTTPError as hexc:
+                body = hexc.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"Bridge HTTP {hexc.code}: {body}") from hexc
+            except urllib.error.URLError:
+                pass
         raise ConnectionError(
             f"Cannot reach Abaqus AI Bridge at http://{host}:{port} ({exc.reason}). "
             "Abaqus/CAE may be closed or the bridge stopped; open Abaqus/CAE or click "
@@ -176,7 +274,8 @@ TOOLS = [
         "name": "abaqus_job_monitor",
         "description": (
             "Inspect Abaqus analysis jobs in mdb.jobs and optionally read the tail and "
-            "***ERROR / ***WARNING diagnostics from <job_name>.sta, .msg, and .dat files."
+            "multi-line ***ERROR / ***WARNING / Abaqus Error diagnostics from "
+            "<job_name>.log, .sta, .msg, and .dat files."
         ),
         "inputSchema": {
             "type": "object",

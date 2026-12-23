@@ -70,7 +70,7 @@ X-Bridge-Token: <session.json 中的 token>
 | `GET` | `/jobs` | 是 | 无 | 快速列出所有 `mdb.jobs` 状态 |
 | `POST` | `/exec` | 是 | `{"code": "...", "mode": "exec"\|"eval", "timeout": 60}` | 在内核主线程执行 Python 代码（`timeout` 范围 `1~3600` 秒） |
 | `POST` | `/screenshot` | 是 | `{"viewport": null, "output_path": null, "fit_view": false}` | 截取当前三维视口并返回 PNG（base64 + 可选落盘） |
-| `POST` | `/job_status` | 是 | `{"job_name": "Job-1", "tail_lines": 40}` | 查询作业状态及 `.sta`/`.msg`/`.dat` 末尾日志和报错/警告 |
+| `POST` | `/job_status` | 是 | `{"job_name": "Job-1", "tail_lines": 40}` | 查询作业状态及 `.log`/`.sta`/`.msg`/`.dat` 末尾日志和多行报错/警告 |
 | `POST` | `/reset` | 是 | `{}` | 重置自定义变量命名空间 |
 | `POST` | `/stop` | 是 | `{}` | 停止本地桥接服务 |
 

@@ -6,7 +6,7 @@ A model-agnostic, non-blocking **Abaqus/CAE GUI Plug-in** + **zero-dependency MC
 - **Real-time Viewport & Model Tree Refresh**: Dispatches discrete commands from `ABQcaeG` (GUI) to `ABQcaeK` (Kernel main thread) via FOX `addTimeout` + `sendCommand`. Every modeling/meshing action immediately updates the 3D Viewport and Model Tree.
 - **Zero-Dependency Standard MCP Server (`abaqus_mcp_server.py`)**: Register once in Antigravity, Cursor, Claude Desktop, Claude Code, or Codex CLI and AI automatically discovers `abaqus_ping`, `abaqus_status`, `abaqus_exec`, `abaqus_screenshot`, `abaqus_job_monitor`, and `abaqus_reset` — no manual handoff prompts needed.
 - **Visual Inspection (`POST /screenshot` & `abaqus_screenshot`)**: Captures the active Abaqus 3D Viewport as PNG and returns it as a native MCP image so multimodal AIs can visually verify geometry, mesh quality, and stress contours.
-- **Non-blocking Job Monitoring (`POST /job_status` & `abaqus_job_monitor`)**: Reads live `mdb.jobs` status plus trailing lines and `***ERROR` / `***WARNING` diagnostics from `.sta`, `.msg`, and `.dat` files.
+- **Non-blocking Job Monitoring (`POST /job_status` & `abaqus_job_monitor`)**: Reads live `mdb.jobs` status plus trailing lines and multi-line `***ERROR` / `***WARNING` / `Abaqus Error:` diagnostics from `.log`, `.sta`, `.msg`, and `.dat` files (UTF-8/GB18030 compatible, bounded scanning for GB-scale logs).
 - **Safe, Non-Intrusive & Proxy-Immune**: Binds strictly to `127.0.0.1`, guards endpoints with a random per-session `X-Bridge-Token` + `Host` check, intercepts `sys.exit()` in user scripts, bypasses system/env proxies (`ProxyHandler({})`), and never touches Windows registry, environment variables, or VPN/proxy settings.
 
 ## Repository Structure
@@ -59,7 +59,7 @@ Available MCP tools:
 - `abaqus_status` — inspect models, parts, materials, steps, instances, jobs, viewport
 - `abaqus_exec` — execute Python on Abaqus kernel main thread with live 3D refresh
 - `abaqus_screenshot` — capture 3D viewport as PNG (returned as native MCP image)
-- `abaqus_job_monitor` — inspect jobs and `.sta`/`.msg`/`.dat` progress & diagnostics
+- `abaqus_job_monitor` — inspect jobs and `.log`/`.sta`/`.msg`/`.dat` progress & diagnostics
 - `abaqus_reset` — reset custom variables in bridge namespace
 
 ## CLI Quick Usage (For Non-MCP Workflows)
@@ -83,7 +83,7 @@ Read `url` and `token` from `%USERPROFILE%\.abaqus_ai_bridge\session.json`, and 
 | `GET` | `/jobs` | Yes | Quick list of all `mdb.jobs` and their statuses |
 | `POST` | `/exec` | Yes | Execute Python (`{"code": "...", "mode": "exec"\|"eval", "timeout": 60}`) |
 | `POST` | `/screenshot` | Yes | Capture active 3D viewport as base64 PNG (+ optional `output_path`) |
-| `POST` | `/job_status` | Yes | Inspect jobs + `.sta`/`.msg`/`.dat` tail and `***ERROR`/`***WARNING` |
+| `POST` | `/job_status` | Yes | Inspect jobs + `.log`/`.sta`/`.msg`/`.dat` tail and multi-line `***ERROR`/`***WARNING` |
 | `POST` | `/reset` | Yes | Reset custom user variables in bridge namespace |
 | `POST` | `/stop` | Yes | Stop the bridge server cleanly |
 
