@@ -8,9 +8,13 @@ Usage:
     python abaqus_ai_client.py ping
     python abaqus_ai_client.py status
     python abaqus_ai_client.py openapi
-    python abaqus_ai_client.py [--timeout SEC] exec "print(list(mdb.models.keys()))"
+    python abaqus_ai_client.py [--timeout SEC] [--checkpoint] exec "print(list(mdb.models.keys()))"
     python abaqus_ai_client.py [--timeout SEC] eval "list(mdb.models.keys())"
-    python abaqus_ai_client.py [--timeout SEC] exec-file path/to/script.py
+    python abaqus_ai_client.py [--timeout SEC] [--checkpoint] exec-file path/to/script.py
+    python abaqus_ai_client.py checkpoint [label]
+    python abaqus_ai_client.py checkpoints
+    python abaqus_ai_client.py rollback [checkpoint_id]
+    python abaqus_ai_client.py checkpoint-delete <checkpoint_id|all>
     python abaqus_ai_client.py screenshot [output.png]
     python abaqus_ai_client.py jobs [job_name]
     python abaqus_ai_client.py reset
@@ -63,16 +67,27 @@ def _probe_fallback_session(opener):
         try:
             with open(fpath, "r", encoding="utf-8") as f:
                 meta = json.load(f)
+            if not isinstance(meta, dict):
+                continue
             host = meta.get("host", "127.0.0.1")
             port = meta.get("port")
+            expected_pid = meta.get("gui_pid")
             if not port or "token" not in meta:
                 continue
             req = urllib.request.Request(f"http://{host}:{port}/ping", method="GET")
             with opener.open(req, timeout=0.3) as resp:
                 ping = json.loads(resp.read().decode("utf-8"))
-            if isinstance(ping, dict) and ping.get("ok") and ping.get("plugin") == "abaqus-ai-bridge":
-                meta["_session_path"] = fpath
-                return meta
+            if not (isinstance(ping, dict) and ping.get("ok") and ping.get("plugin") == "abaqus-ai-bridge"):
+                continue
+            live_pid = ping.get("gui_pid")
+            if expected_pid is not None and live_pid is not None and live_pid != expected_pid:
+                try:
+                    os.remove(fpath)
+                except Exception:
+                    pass
+                continue
+            meta["_session_path"] = fpath
+            return meta
         except Exception:
             continue
     return None
@@ -83,9 +98,12 @@ def load_session(opener=None):
         session_path = find_session_file()
         with open(session_path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict) or "port" not in data or "token" not in data:
+            raise ValueError(f"Malformed session file: {session_path}")
+        data.setdefault("host", "127.0.0.1")
         data["_session_path"] = session_path
         return data
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError):
         if opener is not None:
             fallback = _probe_fallback_session(opener)
             if fallback is not None:
@@ -94,9 +112,12 @@ def load_session(opener=None):
 
 
 def _send_http(opener, sess, method, path, payload, timeout):
-    url = f"http://{sess['host']}:{sess['port']}{path}"
+    host = sess.get("host", "127.0.0.1")
+    port = sess["port"]
+    token = sess["token"]
+    url = f"http://{host}:{port}{path}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"X-Bridge-Token": sess["token"]}
+    headers = {"X-Bridge-Token": token}
     if data is not None:
         headers["Content-Type"] = "application/json; charset=utf-8"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -105,30 +126,37 @@ def _send_http(opener, sess, method, path, payload, timeout):
 
 
 def request(method, path, payload=None, timeout=65):
-    # Bypass system/environment HTTP(S)_PROXY / ALL_PROXY for local loopback calls.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     sess = load_session(opener=opener)
+    host = sess.get("host", "127.0.0.1")
+    port = sess["port"]
     try:
         return _send_http(opener, sess, method, path, payload, timeout)
     except (TimeoutError, socket.timeout) as exc:
         raise TimeoutError(
-            f"Request {method} {path} to Abaqus AI Bridge at http://{sess['host']}:{sess['port']} "
+            f"Request {method} {path} to Abaqus AI Bridge at http://{host}:{port} "
             f"timed out after {timeout:.1f}s.\n"
             "Abaqus may still be executing a heavy command; try increasing --timeout or check Abaqus/CAE."
         ) from exc
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 403:
+            fallback = _probe_fallback_session(opener)
+            if fallback is not None and (
+                fallback.get("port") != port or fallback.get("token") != sess.get("token")
+            ):
+                return _send_http(opener, fallback, method, path, payload, timeout)
         raise RuntimeError(f"HTTP {exc.code}: {body}") from exc
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, (TimeoutError, socket.timeout)):
             raise TimeoutError(
-                f"Request {method} {path} to Abaqus AI Bridge at http://{sess['host']}:{sess['port']} "
+                f"Request {method} {path} to Abaqus AI Bridge at http://{host}:{port} "
                 f"timed out after {timeout:.1f}s.\n"
                 "Abaqus may still be executing a heavy command; try increasing --timeout or check Abaqus/CAE."
             ) from exc
         fallback = _probe_fallback_session(opener)
         if fallback is not None and (
-            fallback.get("port") != sess.get("port") or fallback.get("token") != sess.get("token")
+            fallback.get("port") != port or fallback.get("token") != sess.get("token")
         ):
             try:
                 return _send_http(opener, fallback, method, path, payload, timeout)
@@ -142,7 +170,7 @@ def request(method, path, payload=None, timeout=65):
             except urllib.error.URLError:
                 pass
         raise ConnectionError(
-            f"Cannot connect to Abaqus AI Bridge at http://{sess['host']}:{sess['port']} "
+            f"Cannot connect to Abaqus AI Bridge at http://{host}:{port} "
             f"({exc.reason}).\n"
             f"Session file '{sess.get('_session_path')}' may be stale (Abaqus/CAE closed or bridge stopped).\n"
             "Please open Abaqus/CAE and ensure Plug-ins -> AI Bridge -> Start Server is running."
@@ -151,10 +179,15 @@ def request(method, path, payload=None, timeout=65):
 
 def _parse_args(argv):
     timeout_override = None
+    auto_checkpoint = False
     positional = []
     i = 0
     while i < len(argv):
         arg = argv[i]
+        if arg in ("--checkpoint", "-c"):
+            auto_checkpoint = True
+            i += 1
+            continue
         if arg in ("--timeout", "-t"):
             if i + 1 >= len(argv):
                 raise ValueError("Missing value after --timeout")
@@ -178,7 +211,7 @@ def _parse_args(argv):
             continue
         positional.append(arg)
         i += 1
-    return positional, timeout_override
+    return positional, timeout_override, auto_checkpoint
 
 
 def _configure_stdio():
@@ -194,7 +227,7 @@ def _configure_stdio():
 def main():
     _configure_stdio()
     try:
-        args, timeout_override = _parse_args(sys.argv[1:])
+        args, timeout_override, auto_checkpoint = _parse_args(sys.argv[1:])
     except ValueError as exc:
         sys.stderr.write(f"Error: {exc}\n")
         sys.exit(2)
@@ -205,7 +238,7 @@ def main():
 
     cmd = args[0].lower()
     exec_timeout = timeout_override if timeout_override is not None else 60.0
-    http_timeout = max(exec_timeout + 5.0, 10.0)
+    http_timeout = max(exec_timeout + 10.0, 10.0)
 
     try:
         if cmd == "ping":
@@ -218,26 +251,65 @@ def main():
             res = request("POST", "/reset", payload={}, timeout=timeout_override or 15)
         elif cmd == "stop":
             res = request("POST", "/stop", payload={}, timeout=timeout_override or 5)
+        elif cmd == "checkpoint":
+            label = args[1] if len(args) >= 2 else None
+            res = request(
+                "POST",
+                "/checkpoint",
+                payload={"action": "create", "label": label},
+                timeout=timeout_override or 65.0,
+            )
+        elif cmd == "checkpoints":
+            res = request("GET", "/checkpoints", timeout=timeout_override or 15.0)
+        elif cmd == "rollback":
+            ckpt_id = args[1] if len(args) >= 2 else None
+            res = request(
+                "POST",
+                "/rollback",
+                payload={"checkpoint_id": ckpt_id},
+                timeout=timeout_override or 65.0,
+            )
+        elif cmd == "checkpoint-delete":
+            if len(args) < 2:
+                print("Usage: python abaqus_ai_client.py checkpoint-delete <checkpoint_id|all>")
+                sys.exit(1)
+            res = request(
+                "POST",
+                "/checkpoint",
+                payload={"action": "delete", "checkpoint_id": args[1]},
+                timeout=timeout_override or 20.0,
+            )
         elif cmd in ("exec", "eval"):
             if len(args) < 2:
-                print(f"Usage: python abaqus_ai_client.py [--timeout SEC] {cmd} \"<python code>\"")
+                print(f"Usage: python abaqus_ai_client.py [--timeout SEC] [--checkpoint] {cmd} \"<python code>\"")
                 sys.exit(1)
             res = request(
                 "POST",
                 "/exec",
-                payload={"code": args[1], "mode": cmd, "timeout": exec_timeout},
+                payload={
+                    "code": args[1],
+                    "mode": cmd,
+                    "timeout": exec_timeout,
+                    "checkpoint_before": auto_checkpoint,
+                },
                 timeout=http_timeout,
             )
         elif cmd == "exec-file":
             if len(args) < 2:
-                print("Usage: python abaqus_ai_client.py [--timeout SEC] exec-file <path.py>")
+                print("Usage: python abaqus_ai_client.py [--timeout SEC] [--checkpoint] exec-file <path.py>")
                 sys.exit(1)
             with open(args[1], "r", encoding="utf-8") as f:
                 code = f.read()
             res = request(
                 "POST",
                 "/exec",
-                payload={"code": code, "mode": "exec", "timeout": exec_timeout},
+                payload={
+                    "code": code,
+                    "mode": "exec",
+                    "timeout": exec_timeout,
+                    "checkpoint_before": auto_checkpoint,
+                    "checkpoint_label": f"before_{os.path.basename(args[1])}" if auto_checkpoint else None,
+                },
                 timeout=http_timeout,
             )
         elif cmd == "screenshot":
@@ -266,7 +338,7 @@ def main():
         else:
             sys.stderr.write(f"Unknown command: {cmd}\n")
             sys.exit(1)
-    except (FileNotFoundError, ConnectionError, TimeoutError, RuntimeError, json.JSONDecodeError, OSError) as exc:
+    except (FileNotFoundError, ConnectionError, TimeoutError, RuntimeError, ValueError, KeyError, json.JSONDecodeError, OSError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         sys.exit(1)
 

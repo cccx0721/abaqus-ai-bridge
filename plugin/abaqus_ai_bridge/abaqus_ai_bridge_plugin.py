@@ -8,10 +8,10 @@ Installed in:
 Features:
     - Model-agnostic local REST API (http://127.0.0.1:18765) usable by any AI
       assistant (Antigravity, ChatGPT, Claude, Codex, Cursor, custom Python).
-    - Non-blocking GUI: background HTTP thread + FOX main-thread timer dispatching
-      discrete commands via sendCommand(..., writeToReplay=False) so the 3D Viewport
-      and Model Tree update immediately, abaqus.rpy stays clean, and the GUI remains
-      100% interactive.
+    - Non-blocking GUI between commands: background HTTP thread + FOX main-thread
+      timer dispatching discrete commands via sendCommand(..., writeToReplay=False)
+      so the 3D Viewport and Model Tree update immediately and abaqus.rpy stays clean.
+    - Rolling .cae checkpoints & one-click rollback (/checkpoint, /checkpoints, /rollback).
     - Multi-instance safe: per-instance session tracking in ~/.abaqus_ai_bridge/sessions/
       with automatic session.json failover when closing one of multiple Abaqus windows.
     - Self-describing OpenAPI 3.0 spec at GET /openapi.json.
@@ -34,7 +34,7 @@ from abaqusConstants import ALL
 from abaqusGui import *
 
 PLUGIN_NAME = "Abaqus AI Bridge"
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.4.0"
 HOST = "127.0.0.1"
 PORT_RANGE = range(18765, 18776)
 POLL_INTERVAL_MS = 50
@@ -182,6 +182,20 @@ def _build_openapi_spec(port):
                     "responses": {"200": {"description": "Live Abaqus status JSON"}},
                 }
             },
+            "/jobs": {
+                "get": {
+                    "summary": "Quick list of all mdb.jobs and their statuses",
+                    "security": [{"BridgeToken": []}],
+                    "responses": {"200": {"description": "Jobs summary JSON"}},
+                }
+            },
+            "/checkpoints": {
+                "get": {
+                    "summary": "List rolling .cae snapshots available for instant rollback",
+                    "security": [{"BridgeToken": []}],
+                    "responses": {"200": {"description": "Checkpoint list JSON"}},
+                }
+            },
             "/exec": {
                 "post": {
                     "summary": "Execute Python code in the live Abaqus/CAE kernel main thread",
@@ -197,12 +211,67 @@ def _build_openapi_spec(port):
                                         "code": {"type": "string", "description": "Python code to run in Abaqus kernel"},
                                         "mode": {"type": "string", "enum": ["exec", "eval"], "default": "exec"},
                                         "timeout": {"type": "number", "default": 60},
+                                        "checkpoint_before": {
+                                            "type": "boolean",
+                                            "default": False,
+                                            "description": "Save a rolling .cae snapshot automatically right before executing code",
+                                        },
+                                        "checkpoint_label": {
+                                            "type": "string",
+                                            "description": "Optional label when checkpoint_before is true",
+                                        },
                                     },
                                 }
                             }
                         },
                     },
                     "responses": {"200": {"description": "Execution result with stdout, stderr, result, error"}},
+                }
+            },
+            "/checkpoint": {
+                "post": {
+                    "summary": "Create, list, or delete rolling .cae model snapshots",
+                    "security": [{"BridgeToken": []}],
+                    "requestBody": {
+                        "required": False,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "action": {"type": "string", "enum": ["create", "list", "delete"], "default": "create"},
+                                        "label": {"type": "string", "description": "Optional description of the snapshot"},
+                                        "checkpoint_id": {"type": "string", "description": "Checkpoint ID (or 'all') when action='delete'"},
+                                        "max_keep": {"type": "integer", "default": 5},
+                                        "force": {"type": "boolean", "default": False},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "Checkpoint metadata JSON"}},
+                }
+            },
+            "/rollback": {
+                "post": {
+                    "summary": "Roll back the live Abaqus session to the latest (or specified) .cae checkpoint",
+                    "security": [{"BridgeToken": []}],
+                    "requestBody": {
+                        "required": False,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "checkpoint_id": {"type": "string", "description": "Optional checkpoint ID (defaults to latest)"},
+                                        "restore_original_path": {"type": "boolean", "default": True},
+                                        "force": {"type": "boolean", "default": False},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "Restored checkpoint and live status JSON"}},
                 }
             },
             "/reset": {
@@ -249,6 +318,7 @@ def _build_openapi_spec(port):
                                     "type": "object",
                                     "properties": {
                                         "job_name": {"type": "string", "description": "Optional job name to inspect .log/.sta/.msg/.dat files"},
+                                        "work_dir": {"type": "string", "description": "Optional directory containing solver log files"},
                                         "tail_lines": {"type": "integer", "default": 40},
                                     },
                                 }
@@ -277,8 +347,6 @@ class _RequestError(Exception):
 
 
 class _BridgeHTTPServer(ThreadingHTTPServer):
-    # On Windows, SO_REUSEADDR allows two processes to bind the same port simultaneously,
-    # breaking multi-instance port fallback. Disable it on Windows.
     allow_reuse_address = (os.name != "nt")
     daemon_threads = True
 
@@ -300,7 +368,6 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
-            # Client disconnected before reading the response (e.g. cancelled HTTP call)
             pass
 
     def _normalized_path(self):
@@ -333,17 +400,56 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _read_chunked(self):
+        chunks = []
+        total = 0
+        while True:
+            line = self.rfile.readline(65536)
+            if not line:
+                raise _RequestError(400, "Unexpected EOF in chunked request body")
+            semi = line.find(b";")
+            hex_part = line[:semi] if semi != -1 else line
+            try:
+                chunk_len = int(hex_part.strip(), 16)
+            except ValueError:
+                raise _RequestError(400, "Invalid chunk size in chunked request body")
+            if chunk_len < 0:
+                raise _RequestError(400, "Negative chunk size")
+            if chunk_len == 0:
+                while True:
+                    trailer = self.rfile.readline(65536)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            total += chunk_len
+            if total > MAX_BODY_BYTES:
+                raise _RequestError(413, "Request body exceeds maximum allowed size (%d bytes)" % MAX_BODY_BYTES)
+            data = self.rfile.read(chunk_len)
+            if len(data) < chunk_len:
+                raise _RequestError(400, "Truncated chunk in request body")
+            chunks.append(data)
+            crlf = self.rfile.readline(16)
+            if crlf not in (b"\r\n", b"\n"):
+                raise _RequestError(400, "Missing CRLF after chunk")
+        return b"".join(chunks)
+
     def _read_json(self):
-        raw_len = self.headers.get("Content-Length", "0")
-        try:
-            length = int(raw_len or "0")
-        except (TypeError, ValueError):
-            raise _RequestError(400, "Invalid Content-Length header")
-        if length < 0:
-            raise _RequestError(400, "Negative Content-Length header")
-        if length > MAX_BODY_BYTES:
-            raise _RequestError(413, "Request body exceeds maximum allowed size (%d bytes)" % MAX_BODY_BYTES)
-        raw = self.rfile.read(length) if length > 0 else b"{}"
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te:
+            if te != "chunked":
+                raise _RequestError(400, "Unsupported Transfer-Encoding: %s" % te)
+            raw = self._read_chunked() or b"{}"
+        else:
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_len or "0")
+            except (TypeError, ValueError):
+                raise _RequestError(400, "Invalid Content-Length header")
+            if length < 0:
+                raise _RequestError(400, "Negative Content-Length header")
+            if length > MAX_BODY_BYTES:
+                raise _RequestError(413, "Request body exceeds maximum allowed size (%d bytes)" % MAX_BODY_BYTES)
+            raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except Exception as exc:
@@ -386,6 +492,13 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, resp)
             return
 
+        if path == "/checkpoints":
+            if not self._check_auth():
+                return
+            resp = ctrl.submit_kernel_job({"action": "checkpoint", "checkpoint_action": "list"}, timeout=15.0)
+            self._send_json(200, resp)
+            return
+
         self._send_json(404, {"ok": False, "error": "Not found: %s" % path})
 
     def do_POST(self):
@@ -403,6 +516,74 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/reset":
             resp = ctrl.submit_kernel_job({"action": "reset"}, timeout=15.0)
+            self._send_json(200, resp)
+            return
+
+        if path == "/checkpoint":
+            try:
+                body = self._read_json()
+            except _RequestError as exc:
+                self._send_json(exc.status_code, {"ok": False, "error": exc.message})
+                return
+            raw_act = body.get("action")
+            ckpt_act = "create" if raw_act is None else raw_act
+            if not isinstance(ckpt_act, str) or ckpt_act.strip().lower() not in ("create", "list", "delete"):
+                self._send_json(400, {"ok": False, "error": "action must be 'create', 'list', or 'delete'"})
+                return
+            raw_keep = body.get("max_keep")
+            if raw_keep is not None:
+                if isinstance(raw_keep, bool):
+                    self._send_json(400, {"ok": False, "error": "Invalid 'max_keep': must be an integer"})
+                    return
+                try:
+                    raw_keep = int(raw_keep)
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "Invalid 'max_keep': must be an integer"})
+                    return
+            raw_to = body.get("timeout")
+            try:
+                timeout = 60.0 if raw_to is None else float(raw_to)
+            except (TypeError, ValueError):
+                self._send_json(400, {"ok": False, "error": "Invalid 'timeout': must be a number"})
+                return
+            if not (timeout > 0):
+                self._send_json(400, {"ok": False, "error": "Invalid 'timeout': must be > 0"})
+                return
+            payload = {
+                "action": "checkpoint",
+                "checkpoint_action": ckpt_act.strip().lower(),
+                "label": body.get("label"),
+                "checkpoint_id": body.get("checkpoint_id"),
+                "max_keep": raw_keep,
+                "force": bool(body.get("force") or False),
+            }
+            resp = ctrl.submit_kernel_job(payload, timeout=max(5.0, min(timeout, 600.0)))
+            self._send_json(200, resp)
+            return
+
+        if path == "/rollback":
+            try:
+                body = self._read_json()
+            except _RequestError as exc:
+                self._send_json(exc.status_code, {"ok": False, "error": exc.message})
+                return
+            raw_to = body.get("timeout")
+            try:
+                timeout = 60.0 if raw_to is None else float(raw_to)
+            except (TypeError, ValueError):
+                self._send_json(400, {"ok": False, "error": "Invalid 'timeout': must be a number"})
+                return
+            if not (timeout > 0):
+                self._send_json(400, {"ok": False, "error": "Invalid 'timeout': must be > 0"})
+                return
+            restore_orig = body.get("restore_original_path")
+            payload = {
+                "action": "rollback",
+                "checkpoint_id": body.get("checkpoint_id"),
+                "restore_original_path": True if restore_orig is None else bool(restore_orig),
+                "force": bool(body.get("force") or False),
+            }
+            resp = ctrl.submit_kernel_job(payload, timeout=max(5.0, min(timeout, 600.0)))
             self._send_json(200, resp)
             return
 
@@ -448,6 +629,7 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
             payload = {
                 "action": "job_status",
                 "job_name": body.get("job_name"),
+                "work_dir": body.get("work_dir"),
                 "tail_lines": max(1, min(tail_lines, 200)),
             }
             resp = ctrl.submit_kernel_job(payload, timeout=20.0)
@@ -481,7 +663,13 @@ class _BridgeHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             resp = ctrl.submit_kernel_job(
-                {"action": mode, "code": code},
+                {
+                    "action": mode,
+                    "code": code,
+                    "checkpoint_before": bool(body.get("checkpoint_before") or False),
+                    "checkpoint_label": body.get("checkpoint_label"),
+                    "max_keep": body.get("max_keep"),
+                },
                 timeout=max(1.0, min(timeout, 3600.0)),
             )
             self._send_json(200, resp)
@@ -532,6 +720,7 @@ class AIBridgeController(FXObject):
         self._poll_timer = None
         self._autostart_timer = None
         self._stop_requested = False
+        self._job_lock = threading.Lock()
         self._job_queue = queue.Queue()
         self._inflight = None
         self._active_job = None
@@ -582,7 +771,7 @@ class AIBridgeController(FXObject):
             lines.append(header)
             lines.append("")
         if self.running:
-            lines.append("Status: RUNNING (Non-blocking GUI Plugin)")
+            lines.append("Status: RUNNING (Non-blocking GUI Plugin v%s)" % PLUGIN_VERSION)
             lines.append("URL: http://%s:%d" % (HOST, self.port))
             lines.append("OpenAPI: http://%s:%d/openapi.json" % (HOST, self.port))
             lines.append("Session file: %s" % SESSION_FILE)
@@ -664,6 +853,9 @@ class AIBridgeController(FXObject):
                 "/openapi.json",
                 "/status",
                 "/exec",
+                "/checkpoint",
+                "/checkpoints",
+                "/rollback",
                 "/screenshot",
                 "/job_status",
                 "/jobs",
@@ -671,7 +863,6 @@ class AIBridgeController(FXObject):
                 "/stop",
             ],
         }
-        # Prune stale crashed session records from earlier runs
         self._find_other_live_session()
 
         self._instance_session_file = os.path.join(
@@ -686,11 +877,6 @@ class AIBridgeController(FXObject):
                 pass
 
     def _remove_session_files(self):
-        """
-        Remove this instance's session record; if another Abaqus window is still
-        running, seamlessly hand primary session.json back to it instead of leaving
-        the surviving window unreachable.
-        """
         my_pid = os.getpid()
         if self._instance_session_file and os.path.exists(self._instance_session_file):
             try:
@@ -772,9 +958,10 @@ class AIBridgeController(FXObject):
 
         self.token = secrets.token_hex(16)
         self._stop_requested = False
-        self._inflight = None
-        self._active_job = None
-        self._stale_jobs = []
+        with self._job_lock:
+            self._inflight = None
+            self._active_job = None
+            self._stale_jobs = []
 
         httpd = None
         bound_port = None
@@ -809,8 +996,8 @@ class AIBridgeController(FXObject):
         self._poll_timer = getAFXApp().addTimeout(POLL_INTERVAL_MS, self, self.ID_POLL)
 
         _write_msg(
-            "Started at http://%s:%d (non-blocking GUI plugin). Session: %s"
-            % (HOST, self.port, SESSION_FILE)
+            "Started at http://%s:%d (non-blocking GUI plugin v%s). Session: %s"
+            % (HOST, self.port, PLUGIN_VERSION, SESSION_FILE)
         )
         if not silent:
             self.show_info_dialog("AI Bridge started successfully.")
@@ -833,23 +1020,29 @@ class AIBridgeController(FXObject):
                 pass
             self._poll_timer = None
 
-        if self._inflight is not None:
-            self._inflight.cancelled = True
-            self._inflight.response = {"ok": False, "error": "Bridge stopped before job completed"}
-            self._inflight.event.set()
-            self._inflight = None
+        with self._job_lock:
+            if self._inflight is not None:
+                self._inflight.cancelled = True
+                self._inflight.response = {"ok": False, "error": "Bridge stopped before job completed"}
+                self._inflight.event.set()
+                self._inflight = None
 
-        self._active_job = None
-        self._stale_jobs = []
+            self._active_job = None
+            self._stale_jobs = []
 
-        while not self._job_queue.empty():
-            try:
-                job = self._job_queue.get_nowait()
-                job.cancelled = True
-                job.response = {"ok": False, "error": "Bridge stopped before job started"}
-                job.event.set()
-            except queue.Empty:
-                break
+            while not self._job_queue.empty():
+                try:
+                    job = self._job_queue.get_nowait()
+                    job.cancelled = True
+                    job.response = {"ok": False, "error": "Bridge stopped before job started"}
+                    job.event.set()
+                except queue.Empty:
+                    break
+
+        # Clean session and IPC files BEFORE shutting down HTTP thread so atexit
+        # during Python interpreter finalization can never abort prior to cleanup.
+        self._remove_session_files()
+        self._cleanup_ipc_dir()
 
         httpd = self._httpd
         self._httpd = None
@@ -857,13 +1050,24 @@ class AIBridgeController(FXObject):
             def _close_srv(srv):
                 try:
                     srv.shutdown()
+                except Exception:
+                    pass
+                try:
                     srv.server_close()
                 except Exception:
                     pass
-            threading.Thread(target=_close_srv, args=(httpd,), daemon=True).start()
 
-        self._remove_session_files()
-        self._cleanup_ipc_dir()
+            try:
+                t = threading.Thread(target=_close_srv, args=(httpd,), daemon=True)
+                t.start()
+                t.join(timeout=0.35)
+            except RuntimeError:
+                # Python 3.10+ interpreter shutdown forbids Thread.start(); close socket directly.
+                try:
+                    httpd.server_close()
+                except Exception:
+                    pass
+
         _write_msg("Bridge stopped cleanly.")
 
     def submit_kernel_job(self, payload, timeout=60.0):
@@ -880,14 +1084,22 @@ class AIBridgeController(FXObject):
         wait_margin = min(0.25, max(0.05, timeout * 0.25))
         finished = job.event.wait(timeout=timeout + wait_margin)
         if not finished:
-            # Mark cancelled so onTimeoutPoll never dispatches a ghost job later.
-            job.timed_out = True
-            job.cancelled = True
-            if job.dispatched_at is None:
+            cleanup_now = False
+            busy_sec = None
+            with self._job_lock:
+                if job.response is not None:
+                    return job.response
+                job.timed_out = True
+                job.cancelled = True
+                if job.dispatched_at is None:
+                    cleanup_now = True
+                    active = self._active_job
+                    if active is not None and active.dispatched_at is not None:
+                        busy_sec = max(0.0, time.time() - active.dispatched_at)
+
+            if cleanup_now:
                 self._cleanup_job_files(job)
-                active = self._active_job
-                if active is not None and active.dispatched_at is not None:
-                    busy_sec = max(0.0, time.time() - active.dispatched_at)
+                if busy_sec is not None:
                     return {
                         "ok": False,
                         "error": (
@@ -919,15 +1131,33 @@ class AIBridgeController(FXObject):
     def _finalize_job_from_file(self, job):
         try:
             with open(job.resp_file, "r", encoding="utf-8") as f:
-                job.response = json.load(f)
+                resp = json.load(f)
         except Exception as exc:
-            job.response = {"ok": False, "error": "Failed to read kernel response: %s" % exc}
+            resp = {"ok": False, "error": "Failed to read kernel response: %s" % exc}
+        with self._job_lock:
+            job.response = resp
         self._cleanup_job_files(job)
         job.event.set()
 
+    def _try_claim_job_for_dispatch(self, job):
+        """Atomically verify a queued job has not timed out or been cancelled before dispatch."""
+        now = time.time()
+        with self._job_lock:
+            if job.cancelled:
+                return "cancelled"
+            if (now - job.created_at) > job.timeout:
+                job.timed_out = True
+                job.cancelled = True
+                job.response = {
+                    "ok": False,
+                    "error": "Timed out waiting in queue for Abaqus kernel (%.1fs)" % job.timeout,
+                }
+                return "expired"
+            job.dispatched_at = now
+            self._active_job = job
+            return "claimed"
+
     def _dispatch_to_kernel(self, job):
-        job.dispatched_at = time.time()
-        self._active_job = job
         cmd = (
             "import sys; "
             "sys.path.insert(0, %r) if %r not in sys.path else None; "
@@ -940,6 +1170,8 @@ class AIBridgeController(FXObject):
             lines = job.payload.get("code", "").strip().splitlines()
             preview = lines[0][:70] if lines else ""
             _write_msg("Kernel %s: %s" % (action, preview))
+        elif action in ("checkpoint", "rollback"):
+            _write_msg("Kernel %s" % action)
 
         try:
             _call_send_command(cmd)
@@ -947,22 +1179,23 @@ class AIBridgeController(FXObject):
             if os.path.exists(job.resp_file):
                 self._finalize_job_from_file(job)
             else:
-                job.response = {
-                    "ok": False,
-                    "error": "sendCommand failed (%s): %s" % (type(exc).__name__, exc),
-                }
+                with self._job_lock:
+                    job.response = {
+                        "ok": False,
+                        "error": "sendCommand failed (%s): %s" % (type(exc).__name__, exc),
+                    }
                 self._cleanup_job_files(job)
                 job.event.set()
-            self._active_job = None
+            with self._job_lock:
+                self._active_job = None
             return "done"
 
-        # Standard Abaqus sendCommand is synchronous: resp_file is already on disk here.
         if os.path.exists(job.resp_file):
             self._finalize_job_from_file(job)
-            self._active_job = None
+            with self._job_lock:
+                self._active_job = None
             return "done"
 
-        # Fallback for asynchronous test mocks where resp_file lands on a later poll tick.
         return "inflight"
 
     def onTimeoutPoll(self, sender, sel, ptr):
@@ -990,19 +1223,20 @@ class AIBridgeController(FXObject):
                 job = self._inflight
                 if os.path.exists(job.resp_file):
                     self._finalize_job_from_file(job)
-                    self._inflight = None
-                    self._active_job = None
+                    with self._job_lock:
+                        self._inflight = None
+                        self._active_job = None
                 elif (time.time() - job.dispatched_at) > job.timeout:
-                    job.timed_out = True
-                    job.cancelled = True
-                    job.response = {
-                        "ok": False,
-                        "error": "Kernel execution exceeded timeout (%.1fs)" % job.timeout,
-                    }
-                    # Track late async resp_file for cleanup instead of orphaning it on disk
-                    self._stale_jobs.append(job)
-                    self._inflight = None
-                    self._active_job = None
+                    with self._job_lock:
+                        job.timed_out = True
+                        job.cancelled = True
+                        job.response = {
+                            "ok": False,
+                            "error": "Kernel execution exceeded timeout (%.1fs)" % job.timeout,
+                        }
+                        self._stale_jobs.append(job)
+                        self._inflight = None
+                        self._active_job = None
                     job.event.set()
 
             while self._inflight is None and not self._job_queue.empty():
@@ -1010,22 +1244,18 @@ class AIBridgeController(FXObject):
                     next_job = self._job_queue.get_nowait()
                 except queue.Empty:
                     break
-                if next_job.cancelled:
+                claim = self._try_claim_job_for_dispatch(next_job)
+                if claim == "cancelled":
                     self._cleanup_job_files(next_job)
                     continue
-                if (time.time() - next_job.created_at) > next_job.timeout:
-                    next_job.timed_out = True
-                    next_job.cancelled = True
-                    next_job.response = {
-                        "ok": False,
-                        "error": "Timed out waiting in queue for Abaqus kernel (%.1fs)" % next_job.timeout,
-                    }
+                if claim == "expired":
                     self._cleanup_job_files(next_job)
                     next_job.event.set()
                     continue
                 state = self._dispatch_to_kernel(next_job)
                 if state == "inflight":
-                    self._inflight = next_job
+                    with self._job_lock:
+                        self._inflight = next_job
                     break
         except Exception as exc:
             _write_msg("Poll error: %s" % exc)
@@ -1071,7 +1301,6 @@ toolset.registerGuiMenuButton(
     description="Show current AI Bridge connection URL, session file path, and status.",
 )
 
-# Auto-start cleanly shortly after Abaqus/CAE finishes launching.
 _log_file("Plugin registered successfully (GUI PID=%d)." % os.getpid())
 _BRIDGE_CONTROLLER.schedule_autostart()
 

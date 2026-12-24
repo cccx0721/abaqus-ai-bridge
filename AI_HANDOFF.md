@@ -14,7 +14,7 @@
 - **零依赖通用客户端（推荐直接使用）**：`%USERPROFILE%\.abaqus_ai_bridge\abaqus_ai_client.py`
   - 仅依赖 Python 3 标准库，自动读取 `session.json` 并附带 `X-Bridge-Token` 请求头。
 - **零依赖标准 MCP Server（支持 MCP 的客户端优先使用）**：`%USERPROFILE%\.abaqus_ai_bridge\abaqus_mcp_server.py`
-  - 提供 `abaqus_ping`、`abaqus_status`、`abaqus_exec`、`abaqus_screenshot`、`abaqus_job_monitor`、`abaqus_reset` 共 6 个标准工具。
+  - 提供 `abaqus_ping`、`abaqus_status`、`abaqus_exec`、`abaqus_checkpoint`、`abaqus_rollback`、`abaqus_screenshot`、`abaqus_job_monitor`、`abaqus_reset` 共 8 个标准工具。
 - **运行日志**：`%USERPROFILE%\.abaqus_ai_bridge\plugin.log`（满 1 MB 自动轮转）
 
 ---
@@ -43,8 +43,12 @@ python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" exec-file "path\
 python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" --timeout 300 exec-file "path\to\heavy_mesh.py"
 ```
 
-### 2.4 视口截图、作业监控与其他常用命令
+### 2.4 自动存档/一键回滚、视口截图与作业监控
 ```powershell
+python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" checkpoint "before_partition"
+python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" checkpoints
+python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" rollback
+python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" --checkpoint exec-file "risky_edit.py"
 python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" screenshot "viewport.png"
 python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" jobs Job-1
 python "$env:USERPROFILE\.abaqus_ai_bridge\abaqus_ai_client.py" openapi
@@ -68,7 +72,10 @@ X-Bridge-Token: <session.json 中的 token>
 | `GET` | `/openapi.json` | 否 | 无 | 标准 OpenAPI 3.0 规范文档 |
 | `GET` | `/status` | 是 | 无 | 读取当前 Abaqus `mdb` 与 `session` 实时状态 |
 | `GET` | `/jobs` | 是 | 无 | 快速列出所有 `mdb.jobs` 状态 |
-| `POST` | `/exec` | 是 | `{"code": "...", "mode": "exec"\|"eval", "timeout": 60}` | 在内核主线程执行 Python 代码（`timeout` 范围 `1~3600` 秒） |
+| `GET` | `/checkpoints` | 是 | 无 | 列出所有可回滚的 `.cae` 快照存档 |
+| `POST` | `/exec` | 是 | `{"code": "...", "mode": "exec"\|"eval", "timeout": 60, "checkpoint_before": false}` | 在内核主线程执行 Python 代码（`checkpoint_before=true` 可自动先存档） |
+| `POST` | `/checkpoint` | 是 | `{"action": "create"\|"list"\|"delete", "label": "...", "max_keep": 5}` | 创建、列出或删除滚动 `.cae` 模型快照 |
+| `POST` | `/rollback` | 是 | `{"checkpoint_id": null, "restore_original_path": true}` | 一键回滚到最新（或指定 ID）快照并刷新三维视口 |
 | `POST` | `/screenshot` | 是 | `{"viewport": null, "output_path": null, "fit_view": false}` | 截取当前三维视口并返回 PNG（base64 + 可选落盘） |
 | `POST` | `/job_status` | 是 | `{"job_name": "Job-1", "tail_lines": 40}` | 查询作业状态及 `.log`/`.sta`/`.msg`/`.dat` 末尾日志和多行报错/警告 |
 | `POST` | `/reset` | 是 | `{}` | 重置自定义变量命名空间 |
